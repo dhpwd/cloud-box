@@ -42,44 +42,56 @@ pre-commit init-templatedir "$HOME/.git-template" >/dev/null
 failed=()
 review=()
 blocked=()
+ran=()
 
 # One repo's frozen install, with the manager its lockfile names. A lockfile
 # written by another version of bun or pnpm can fail a frozen install, so the
-# version the repo's packageManager field pins is the one run. The install
-# scripts the manager skipped are listed for the owner to approve, never
-# approved here: approving them all would undo the managers' protection.
+# version the repo's packageManager field pins is the one run. Each manager keeps
+# its own default for dependencies' install scripts, as on the owner's laptop:
+# npm, and pnpm before 10, run them, which is reported for information. pnpm 10
+# and later and bun skip them, and those are listed for the owner to approve with
+# the repo's pinned manager, never approved here.
 install_node() {
-  local dir=$1 path=$2 pm=$3 pinned log list rc=0 skipped=
+  local dir=$1 path=$2 pm=$3 pinned list rc=0 skipped='' info='' approve=''
   local run=("$pm") args=(install --frozen-lockfile)
   [ "$pm" != npm ] || args=(ci)
   pinned=$(jq -r '.packageManager // empty' "$path/package.json" 2>/dev/null || true)
   pinned=${pinned%%+*}
   case $pinned in "$pm"@[0-9]*) [ "$pm" = npm ] || run=(npx --yes "$pinned") ;; *) pinned= ;; esac
-  log=$(mktemp)
-  (cd "$path" && "${run[@]}" "${args[@]}") 2>&1 | tee "$log" || rc=$?
+  (cd "$path" && "${run[@]}" "${args[@]}") || rc=$?
   case $pm in
     npm)
       if [ "$rc" -eq 0 ]; then
         list=$(cd "$path" && npm install-scripts ls --json 2>/dev/null) &&
-          skipped=$(jq -er '[.allowScripts[]?.changes[]? | select(.change == "pending") | .key] | join(", ")' <<<"$list") ||
-          skipped="unknown, as npm install-scripts ls failed: run it in the repo"
+          info=$(jq -er '[.allowScripts[]?.changes[]? | select(.change == "pending") | .key] | join(", ")' <<<"$list") ||
+          info="couldn't be listed, as npm install-scripts ls failed"
       fi ;;
     pnpm)
-      skipped=$(sed -n 's/.*Ignored build scripts: *//p' "$log" | head -1)
-      skipped=${skipped%.} ;;
+      if [[ $pinned =~ ^pnpm@[0-9]\. ]]; then
+        info="${pinned#pnpm@} runs every dependency's install scripts"
+      elif [ -f "$path/node_modules/.modules.yaml" ]; then
+        skipped=$(jq -r '(.ignoredBuilds // []) | join(", ")' "$path/node_modules/.modules.yaml" 2>/dev/null) ||
+          skipped="unknown, as node_modules/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
+        approve="${run[*]} approve-builds, then ${run[*]} install --frozen-lockfile"
+      fi ;;
     bun)
-      if [ "$rc" -eq 0 ]; then
-        if list=$(cd "$path" && bun pm untrusted 2>/dev/null); then
-          skipped=$(sed -n 's#^\./node_modules/\(.*\) @\(.*\)$#\1@\2#p' <<<"$list" | paste -sd, - | sed 's/,/, /g')
-        else
-          skipped="unknown, as bun pm untrusted failed: run it in the repo"
-        fi
+      approve="${run[*]} pm trust <pkg>"
+      if [ "$rc" -ne 0 ]; then
+        :
+      elif jq -e 'has("workspaces")' "$path/package.json" >/dev/null 2>&1; then
+        skipped="unknown, as ${run[*]} pm untrusted at the root misses the workspaces' dependencies: run it in each workspace"
+      elif list=$(cd "$path" && "${run[@]}" pm untrusted 2>/dev/null); then
+        skipped=$(sed -n 's#^\./node_modules/\(.*\) @\(.*\)$#\1@\2#p' <<<"$list" | paste -sd, - | sed 's/,/, /g')
+      else
+        skipped="unknown, as ${run[*]} pm untrusted failed: run it in the repo"
       fi ;;
   esac
-  rm -f "$log"
+  [ -z "$info" ] || ran+=("$dir ($pm): $info")
   if [ -n "$skipped" ]; then
-    blocked+=("$dir ($pm): $skipped")
-  elif [ "$rc" -ne 0 ] && [ "$pm" != npm ] && [ -z "$pinned" ]; then
+    blocked+=("$dir ($pm): $skipped. Approve the ones the owner trusts with: $approve")
+  elif [ "$rc" -ne 0 ] && [ "$pm" != npm ] && [ -n "$pinned" ]; then
+    failed+=("$dir: ${run[*]} ${args[*]} failed. If the lockfile was written by another $pm version than the $pinned its package.json pins, correct the pin, or ask a session in $dir to install its dependencies")
+  elif [ "$rc" -ne 0 ] && [ "$pm" != npm ]; then
     failed+=("$dir: ${run[*]} ${args[*]} failed. If the lockfile was written by another $pm version, add \"packageManager\": \"$pm@<that version>\" to its package.json, or ask a session in $dir to install its dependencies")
   elif [ "$rc" -ne 0 ]; then
     failed+=("$dir: ${run[*]} ${args[*]} failed")
@@ -130,14 +142,18 @@ if [ ${#review[@]} -gt 0 ]; then
   printf '    %s\n' "${review[@]}"
 fi
 
+if [ ${#ran[@]} -gt 0 ]; then
+  echo
+  echo "==> For information: these ran dependencies' install scripts without review,"
+  echo "    as the same manager does on the owner's laptop:"
+  printf '    %s\n' "${ran[@]}"
+fi
+
 if [ ${#blocked[@]} -gt 0 ]; then
   echo
-  echo "==> Needs the owner: these repos' package managers skipped the install scripts"
-  echo "    below, so the repos may not work until the owner approves the ones they"
-  echo "    trust, in the repo, and installs again:"
-  echo "      npm:  npm install-scripts approve <pkg>, then npm ci"
-  echo "      pnpm: pnpm approve-builds, then pnpm install --frozen-lockfile"
-  echo "      bun:  bun pm trust <pkg>"
+  echo "==> Needs the owner: these repos' package managers skipped dependencies'"
+  echo "    install scripts, so the repos may not work until the owner approves the"
+  echo "    ones they trust, in the repo:"
   printf '    %s\n' "${blocked[@]}"
 fi
 

@@ -11,13 +11,13 @@ The owner never needs a terminal once the box is built. The why behind the setup
 - **The operator** builds the box. That's me when I set one up for you, or you when you build your own
 - **The owner** holds the accounts: the server, Tailscale, Claude, GitHub, the laptop and the phone
 
-A step on the owner's laptop is run by whoever is at its keyboard. When I build a box for you, that can be me, under keyboard control you grant on the call. The scripts don't depend on which.
+A step on the owner's laptop is run by the owner. When I build a box for you, I send each command that runs there as a message for you to paste into Terminal, with your screen shared. You type your own passwords and sign-in codes and never send them to me. The one exception is Netcup's emailed root password, which I use once, before the base build. Steps that need no secret of yours, such as the GitHub sign-in, run in my own session on the box, and you enter the code it shows in your browser.
 
 ## Before you start
 
 **The server.** A Netcup VPS 2000 G12.5 (8 vCores, 16GB RAM, 256GB SSD) with the image "Debian 13.8.0 BIOS amd64 (Minimal)", on a 1-month term, at about €31 a month including UK VAT (netcup.com, read 21/11/2026). The delivered server boots BIOS, and the image install page also offers a UEFI version. Netcup provisions only after an advance payment approved with 3-D Secure: Customer Control Panel → Invoices → the card icon next to the invoice → approve in the bank app. Only an email asks for it. Once paid, the server can arrive within about 20 minutes.
 
-**The SSH key.** Netcup's order form and image install page have no field for a key, so the server arrives with a root password only, in Netcup's delivery email. The owner sends the operator the server's IP address and that password. The operator adds their key once with `ssh-copy-id` before the base build (step 1) and deletes the message once the key is on. At step 2 the owner sets a new root password, which retires the emailed one.
+**The SSH key.** Netcup's order form and image install page have no field for a key, so the server arrives with a root password only, in Netcup's delivery email. The owner sends the operator the server's IP address, that password and the ED25519 host key fingerprint from the same email. The operator adds their key once with `ssh-copy-id` before the base build (step 1) and deletes the message once the key is on. At step 2 the owner sets a new root password in Netcup's web console, which retires the emailed one.
 
 **The owner needs:**
 
@@ -27,7 +27,7 @@ A step on the owner's laptop is run by whoever is at its keyboard. When I build 
 - The Claude app on their phone
 - A Mac or Linux laptop. `laptop/push.sh` doesn't run on Windows
 
-**The operator needs:** the server's IP address and the root password from Netcup's delivery email, the repo list, the names of the connectors to bring across (`laptop/push.sh` lists them by name when it runs without `--connectors`, and `claude mcp list` would show their keys on a shared screen), and any env files or folders with no git remote, with where each one goes on the box.
+**The operator needs:** the server's IP address, and the root password and ED25519 host key fingerprint from Netcup's delivery email, the repo list, the names of the connectors to bring across (`laptop/push.sh` lists them by name when it runs without `--connectors`, and `claude mcp list` would show their keys on a shared screen), and any env files or folders with no git remote, with where each one goes on the box.
 
 ## The inputs
 
@@ -62,7 +62,7 @@ This is the order when I build a box for someone else. "Root" and "box user" are
 | 9    | Operator, root, with the owner's laptop | `02-tailscale-lockdown.sh close`. Public SSH closes. This is the last configuration step                                                                                       |
 | 10   | Operator, root                          | `06-handover.sh` removes the operator's key. The operator disconnects and the owner repeats one short operation from the phone                                                 |
 
-**Building your own box,** you are both roles and the order changes: run step 9 straight after step 2, then steps 3 to 8 over Tailscale (`ssh <box user>@<box name>`), and skip step 10. The two orders differ because of who can get back in. You are on your own tailnet, so if a connection drops after the close you open another. An operator building for someone else is not on the owner's tailnet, so after the close a dropped session is gone for good, and the rest of the call would move onto keyboard control of the owner's laptop. So for them the close comes last, and the base build has already made public SSH key-only before any of the owner's sign-ins arrive.
+**Building your own box,** you are both roles and the order changes: run step 9 straight after step 2, then steps 3 to 8 over Tailscale (`ssh <box user>@<box name>`), and skip step 10. The two orders differ because of who can get back in. You are on your own tailnet, so if a connection drops after the close you open another. An operator building for someone else is not on the owner's tailnet, so after the close a dropped session is gone for good, and the rest of the call would move onto commands the owner pastes on their own laptop. So for them the close comes last, and the base build has already made public SSH key-only before any of the owner's sign-ins arrive.
 
 ### 1. Base build (operator, root)
 
@@ -72,10 +72,14 @@ On the operator's laptop, with the root password from Netcup's delivery email:
 ssh-copy-id -i <operator key>.pub root@<server ip>
 ```
 
-At this first connection, check the ED25519 fingerprint SSH shows against the one in the delivery email before accepting it. Connect without `-o BatchMode=yes`, which fails on a new host key. Then delete the message that held the password.
+At this first connection, check the ED25519 fingerprint SSH shows against the one in the delivery email before accepting it. Connect without `-o BatchMode=yes`, which fails on a new host key. Then check the key works on its own, and only then delete the message that held the password:
 
 ```bash
-ssh root@<server ip>
+ssh -i <operator key> -o PasswordAuthentication=no root@<server ip> true
+```
+
+```bash
+ssh -i <operator key> root@<server ip>
 apt-get update && apt-get install -y git
 git clone https://github.com/dhpwd/cloud-box /opt/cloud-box
 cp /opt/cloud-box/box.env.example /opt/cloud-box/box.env
@@ -98,7 +102,7 @@ The checkout and `box.env` stay owned by root and not writable by the box user: 
 The owner opens the URL it prints and signs in to their Tailscale account, then installs Tailscale on the laptop under the same account. Two proofs, now, while public SSH is still there as a way back:
 
 1. From the owner's laptop: `ssh <box user>@<box name>`, where the box name is the MagicDNS name the script printed. On a new tailnet Tailscale may print a link to approve in the browser first
-2. The owner sets a new root password over Tailscale SSH (`ssh root@<box name>`, then `passwd`), which retires the emailed one, and signs in as root with it in the provider's web console – see [Root on the box](#root-on-the-box)
+2. The owner signs in as root in Netcup's web console (Screen) with the emailed password and runs `passwd` to set their own, which retires the emailed one – see [Root on the box](#root-on-the-box)
 
 ### 3. Claude and GitHub sign-ins (owner, box user)
 
@@ -111,13 +115,13 @@ claude          # then /login, open the URL, sign in, paste the code back, then 
 
 The first `claude` as the box user asks whether to trust the home folder before `/login`. Answer yes: it lasts that session only.
 
-GitHub, in any box-user session:
+GitHub, in the operator's box-user session:
 
 ```bash
 gh auth login --hostname github.com --git-protocol https --web
 ```
 
-It says it can't copy the code to the clipboard or open a browser, which is expected on the box: the owner enters the code it prints at [github.com/login/device](https://github.com/login/device).
+It says it can't copy the code to the clipboard or open a browser, which is expected on the box: the owner enters the code it prints at [github.com/login/device](https://github.com/login/device) in their own browser.
 
 ### 4. Repos (operator, box user)
 
@@ -125,7 +129,7 @@ It says it can't copy the code to the clipboard or open a browser, which is expe
 /opt/cloud-box/scripts/03-repos.sh
 ```
 
-It clones each repo in `REPOS` into `~/Workspace`, installs dependencies with the manager the lockfile names (bun, pnpm or npm, and `uv sync` where there is a `uv.lock`), installs each repo's pre-commit hooks, and lets a session's `git push` use the owner's GitHub sign-in. Where a repo's `package.json` names a bun or pnpm version in `packageManager`, it installs with that version, since a lockfile written by another version can fail a frozen install. npm, pnpm and bun all skip a dependency's install script until it is approved, so it lists the ones each repo's manager skipped under "Needs the owner", with the command to approve them: the owner approves the ones they trust on the call, and the install runs again. It never approves them all, which would undo that protection, and a repo with skipped scripts doesn't count as installed. A repo with no lockfile it recognises gets a review line: confirm nothing needs installing, or install it by hand. If a clone or an install fails it carries on through the list, then stops naming what failed. Run it again once that's fixed: an existing clone is pulled fast-forward only, never overwritten.
+It clones each repo in `REPOS` into `~/Workspace`, installs dependencies with the manager the lockfile names (bun, pnpm or npm, and `uv sync` where there is a `uv.lock`), installs each repo's pre-commit hooks, and lets a session's `git push` use the owner's GitHub sign-in. Where a repo's `package.json` names a bun or pnpm version in `packageManager`, it installs with that version, since a lockfile written by another version can fail a frozen install. Each manager keeps its own default for dependencies' install scripts, as on the owner's laptop. npm, and pnpm before 10, run them, and it lists what ran without review for information. pnpm 10 and later and bun skip them until approved: it lists those per repo under "Needs the owner", with the approve command for the repo's pinned manager, and that repo doesn't count as installed until the owner approves the ones they trust on the call. It never approves them all. A repo with no lockfile it recognises gets a review line: confirm nothing needs installing, or install it by hand. If a clone or an install fails it carries on through the list, then stops naming what failed. Run it again once that's fixed: an existing clone is pulled fast-forward only, never overwritten.
 
 **A repo that needs an env file before its install:** an install hook can succeed with the wrong defaults when the file is missing, so copy it in between two runs:
 
@@ -168,10 +172,10 @@ scp -r <folder on the laptop> <box user>@<box name>:<where it goes, such as Work
 
 ### 6. Connector sign-ins and the trust step (box user)
 
-`04-connectors.sh` ends by listing each connector's status and the sign-ins still needed. The owner makes those:
+`04-connectors.sh` ends by listing each connector's status and the sign-ins still needed. The operator starts each one in their own box-user session, and the owner completes it in their browser:
 
-- A claude.ai connector: `claude mcp login "claude.ai <Name>" --no-browser`, then open the link it prints on any device
-- Any other connector that needs a browser sign-in: run `claude`, then `/mcp`, choose it and follow the steps
+- A claude.ai connector: `claude mcp login "claude.ai <Name>" --no-browser`, then the owner opens the link it prints
+- Any other connector that needs a browser sign-in: run `claude`, then `/mcp`, choose it and follow the steps. Where it asks for a code to be pasted back, the owner does that in their own box-user session, as for Claude's sign-in
 
 Then the operator runs the trust step, once per repo in `RC_REPOS`, in a terminal as the box user. Under systemd a Remote Control server can't ask its first-run questions and exits instead, so they are answered here:
 
@@ -200,18 +204,20 @@ It installs a systemd user unit, `claude-rc@<repo>.service`, for each repo in `R
 
 ### 9. Close public SSH (operator, root, with the owner's laptop open)
 
+The agents have run on the box by now (step 8), so the line first checks the checkout and the directories above it from root's own shell, and runs nothing if the check fails or finds anything that is a symlink, isn't root's, or can be written by another account:
+
 ```bash
-/opt/cloud-box/scripts/02-tailscale-lockdown.sh close
+if out=$(find /opt/cloud-box \( -type l -o ! -uid 0 -o -perm /022 \) -print -quit && find / /opt -maxdepth 0 \( -type l -o ! -uid 0 -o -perm /022 \) -print) && [ -z "$out" ]; then /opt/cloud-box/scripts/02-tailscale-lockdown.sh close; else echo "refusing: ${out:-the checkout scan failed} (a symlink, not root's, or writable by another account). Make a fresh clone"; false; fi
 ```
 
 It binds sshd to the Tailscale address, turns off root login and passwords for sshd, allows only `BOX_USER`, and sets ufw to accept only Tailscale's interface. No service on the server can be reached from the public internet. The only open port is Tailscale's, which answers nothing but your own devices. Before it changes anything it arms a revert: unless a second prompt confirms a fresh connection worked, the whole change is undone after 300 seconds. When it asks, the owner opens a new connection from their laptop (`ssh -S none <box user>@<box name>`, where `-S none` keeps SSH from reusing a connection it already has open), and the operator answers `yes` only once that has worked. If the 300 seconds run out first, the revert stops the close, mid-step or at the prompt, and reopens public SSH: run the close again. The shell then prints "[1]+ Stopped" and "Killed" for the close, which is expected.
 
 ### 10. Handover (operator, root)
 
-Run it in the root session that ran the close: after the close root can't sign in over SSH, and the operator isn't on the tailnet. The agents have run on the box by now, so the line first checks the checkout from root's own shell, and runs nothing if anything in it is a symlink, isn't root's, or can be written by another account:
+Run it in the root session that ran the close: after the close root can't sign in over SSH, and the operator isn't on the tailnet. It checks the checkout first, the same way as step 9's line:
 
 ```bash
-out=$(find /opt/cloud-box \( -type l -o ! -uid 0 -o -perm /022 \) -print -quit); [ -z "$out" ] || { echo "refusing: $out is a symlink, isn't root's, or can be written by another account. Make a fresh clone"; false; } && /opt/cloud-box/scripts/06-handover.sh
+if out=$(find /opt/cloud-box \( -type l -o ! -uid 0 -o -perm /022 \) -print -quit && find / /opt -maxdepth 0 \( -type l -o ! -uid 0 -o -perm /022 \) -print) && [ -z "$out" ]; then /opt/cloud-box/scripts/06-handover.sh; else echo "refusing: ${out:-the checkout scan failed} (a symlink, not root's, or writable by another account). Make a fresh clone"; false; fi
 ```
 
 It refuses until the close has been confirmed with no revert pending, and while sshd would still allow a root login or a password, naming the file responsible. It also stops if it can't read a key file or the operator's key is still there after removal. Then it removes the operator's key from root and the box user, prints the fingerprints of the keys left (fingerprints only), and prints the box's final state: the Remote Control servers, the Tailscale name, the sshd settings, the laptop line for any later re-run of `push.sh` and every firewall rule for IPv4 and IPv6. It leaves a marker so `01-base.sh` never adds the operator's key again, and sets up nothing for later access. The operator then closes every session, and the owner repeats one short operation from the phone to show the box works as delivered.
@@ -220,12 +226,12 @@ If the operator's root session was lost after the close, the owner runs it inste
 
 ## The owner's steps, in one list
 
-- Before the call: order the server and approve its advance payment with 3-D Secure, send the operator its IP address and the root password from Netcup's delivery email, sign up for Tailscale and install it on the laptop, check the Claude plan (and the Remote Control toggle on a Team or Enterprise plan), install the Claude app on the phone
-- Step 2: sign in to Tailscale from the link, connect once from the laptop, set a new root password (which retires the emailed one) and sign in to the provider's console as root
+- Before the call: order the server and approve its advance payment with 3-D Secure, send the operator its IP address, and the root password and host key fingerprint from Netcup's delivery email, sign up for Tailscale and install it on the laptop, check the Claude plan (and the Remote Control toggle on a Team or Enterprise plan), install the Claude app on the phone
+- Step 2: sign in to Tailscale from the link, connect once from the laptop, then sign in as root in Netcup's web console (Screen) with the emailed password and set their own with `passwd`, which retires the emailed one
 - Step 3: the Claude sign-in (screen share paused) and the GitHub device code
 - Step 4: approve the install scripts `03-repos.sh` lists under "Needs the owner", only the ones they trust
-- Step 5: run `push.sh` on the laptop, or hand over keyboard control to run it, and answer `yes` to what it will send
-- Step 6: each connector's sign-in
+- Step 5: paste the `push.sh` line the operator sends into Terminal, with the screen shared, and answer `yes` to what it will send
+- Step 6: each connector's sign-in, in their browser
 - Step 8: the four checks from the phone
 - Step 9: a fresh connection from the laptop when the close asks for it
 - Step 10: one short operation from the phone
@@ -239,12 +245,7 @@ Tailscale, Claude, GitHub and each connector. The operator never holds the owner
 
 The owner signs in as root in the provider's web console at step 2 and again for a repair, so they need root's password. Nothing here sets it.
 
-The simplest way to set one is from the owner's laptop over Tailscale SSH, with the screen share paused:
-
-```bash
-ssh root@<box name>     # Tailscale may ask for a browser approval first
-passwd
-```
+The owner sets their own at step 2 in Netcup's web console (Screen in the Server Control Panel), recommended on the call: sign in as root with the emailed password, run `passwd` and type the new one twice.
 
 From Netcup's help pages (read 25/11/2026: [accessing your server](https://www.netcup.com/en/helpcenter/documentation/server/accessing-server), [setting a new password](https://www.netcup.com/en/helpcenter/documentation/server/access), [media](https://www.netcup.com/en/helpcenter/documentation/server/media)): for a server delivered with its default image, the email titled "Ihr vServer bei netcup ist bereit gestellt." contains the root password, and the console is the "Screen" item in the Server Control Panel. The control panel can also set a new root password under Access ("Set Root Password"), but only with the server powered off, which stops any sessions running on it. After an image is installed from the control panel, it shows the new root password. Netcup's help pages say a key can go in when an image is installed, but neither the order form nor the image install page has a field for one, so the server arrives with the emailed root password only.
 
@@ -256,7 +257,7 @@ Every Remote Control server opens one session in its repo the first time it star
 
 ## Adding a repo later
 
-As root, add it to `REPOS` (and `RC_REPOS`, if that is set) in `/opt/cloud-box/box.env`. Then, as the box user: `03-repos.sh`, the trust step for the new repo, and `05-remote-control.sh`. The servers already running are left alone. For an owner who doesn't use a terminal, this is a job for a helper under keyboard control (see below).
+As root, add it to `REPOS` (and `RC_REPOS`, if that is set) in `/opt/cloud-box/box.env`. Then, as the box user: `03-repos.sh`, the trust step for the new repo, and `05-remote-control.sh`. The servers already running are left alone. For an owner who doesn't use a terminal, a helper does it on a call, sending each command for the owner to paste (see below).
 
 ## If a setup is interrupted
 
@@ -277,7 +278,7 @@ One rule wherever a setup stops: if the owner's laptop has reached the box over 
 
 The owner reaches the box over Tailscale SSH from any laptop signed in to their Tailscale account: `ssh <box user>@<box name>`, and `ssh root@<box name>` after a browser approval. If Tailscale or SSH is the fault, root signs in through the provider's web console. A new or replaced laptop needs only Tailscale signed in, with no key file to carry across.
 
-After the handover, someone helping the owner has no access of their own. The owner shares their screen on a call and hands over keyboard control, and the helper works from the owner's laptop over that route, or in the provider's console if Tailscale or SSH is the fault. The owner types no terminal commands.
+After the handover, someone helping the owner has no access of their own. The owner shares their screen on a call, and the helper sends each command as a message for the owner to paste into Terminal, run over that route, or in the provider's console if Tailscale or SSH is the fault. The owner types their own passwords and codes.
 
 **Granting sudo.** The box user has no password and isn't in the `sudo` group, so the agents can't give themselves admin rights. To grant it deliberately, as root: `passwd <box user>`, then `usermod -aG sudo <box user>`. Every session on the box runs as that account, so think before you do. `01-base.sh` refuses to run while the box user has sudo, so take it away again before re-running the base build.
 

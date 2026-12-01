@@ -86,9 +86,9 @@ NOT_COPIED = {
     "skills/synced": "claude.ai's synced skills, which Claude Code on the box fetches itself",
     "skills/.trash": "Claude Code's deleted skills",
 }
-# The folders in the box user's ~/Workspace, read from the box before the
-# report: a path inside one of them loads there too.
-BOX_WORKSPACE = [d for d in os.environ.get("PUSH_BOX_WORKSPACE", "").splitlines() if d]
+# The paths under ~/Workspace the copied files name that exist on the box,
+# read from the box before the report: those load there too.
+BOX_PRESENT = set(p for p in os.environ.get("PUSH_BOX_PRESENT", "").splitlines() if p)
 HISTORY = re.compile(r"^(history\.jsonl|\.?[A-Za-z0-9_]*history|.+\.history)$", re.I)
 MANIFEST = os.environ.get("PUSH_MANIFEST", "")
 STAGE = os.environ.get("PUSH_STAGE", "")
@@ -180,9 +180,6 @@ def collect():
     sent, dropped = [], []
 
     def add(lp, name, stack):
-        if name in NOT_COPIED:
-            dropped.append((name, NOT_COPIED[name]))
-            return
         if any(under(name, e) for e in excludes):
             dropped.append((name, "excluded"))
             return
@@ -190,6 +187,10 @@ def collect():
             dropped.append((name, "a broken symlink"))
             return
         rp = real(lp)
+        for n, why in NOT_COPIED.items():
+            if under(rp, real(os.path.join(CLAUDE, n))):
+                dropped.append((name, why))
+                return
         why = forbidden(rp)
         if why:
             dropped.append((name, "points into " + why))
@@ -342,8 +343,41 @@ def landed(path, names):
 
 
 def on_box(path):
-    """True if a laptop path is inside a folder the box user has in ~/Workspace."""
-    return any(under(os.path.normpath(path), os.path.join(HOME, "Workspace", d)) for d in BOX_WORKSPACE)
+    """True if a laptop path under ~/Workspace exists on the box."""
+    return os.path.relpath(os.path.normpath(path), HOME) in BOX_PRESENT
+
+
+def references(name, text, names):
+    """(shown_as, target) for each path a copied file names that wasn't sent."""
+    base = os.path.dirname(os.path.join(CLAUDE, name))
+    hits = [(m.group(0), m.group(1)) for m in IMPORT.finditer(text)]
+    hits += [(m.group(0), m.group(0)) for m in HOMEPATH.finditer(text)]
+    for shown_as, path in hits:
+        target = os.path.normpath(expand(path, base))
+        if not landed(target, names):
+            yield shown_as, target
+
+
+def staged_texts(names):
+    for i, name in enumerate(names):
+        try:
+            with open(staged_path(i), encoding="utf-8") as fh:
+                yield name, fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+
+
+def workspace_refs():
+    """The paths under ~/Workspace the copied files name, relative to the home."""
+    names = approved()
+    ws = os.path.join(HOME, "Workspace")
+    out = set()
+    for name, text in staged_texts(names):
+        for _, target in references(name, text, names):
+            if under(target, ws):
+                out.add(os.path.relpath(target, HOME))
+    for p in sorted(out):
+        print(p)
 
 
 def expand(p, base):
@@ -356,22 +390,12 @@ def expand(p, base):
 def report():
     names = approved()
     users, outside = [], []
-    for i, name in enumerate(names):
-        rp = staged_path(i)
-        try:
-            with open(rp, encoding="utf-8") as fh:
-                text = fh.read()
-        except (OSError, UnicodeDecodeError):
-            continue
+    for name, text in staged_texts(names):
         if "/Users/" in text or HOME + "/" in text:
             users.append(name)
-        base = os.path.dirname(os.path.join(CLAUDE, name))
         found, seen = [], set()
-        hits = [(m.group(0), m.group(1)) for m in IMPORT.finditer(text)]
-        hits += [(m.group(0), m.group(0)) for m in HOMEPATH.finditer(text)]
-        for shown_as, path in hits:
-            target = os.path.normpath(expand(path, base))
-            if target not in seen and not landed(target, names) and not on_box(target):
+        for shown_as, target in references(name, text, names):
+            if target not in seen and not on_box(target):
                 seen.add(target)
                 found.append(shown_as)
         if found:
@@ -380,6 +404,8 @@ def report():
     print("Copied into ~/.claude on the box:")
     for k in dict.fromkeys(entry_key(n) for n in names):
         print("  " + k)
+    if not names:
+        print("  (nothing)")
     if users:
         print("\nMention /Users/ or this laptop's home directory, which the box doesn't have. Fix by hand:")
         for n in users:
@@ -417,8 +443,12 @@ elif mode == "preview":
 elif mode == "connectors":
     servers = user_servers()
     json.dump({n: servers[n] for n in chosen}, sys.stdout)
+elif mode == "count":
+    print(len(approved()))
 elif mode == "archive":
     archive()
+elif mode == "workspace-refs":
+    workspace_refs()
 elif mode == "report":
     report()
 else:
@@ -474,7 +504,9 @@ echo "    link: open it in a browser, approve, and the copy carries on."
 
 failed=0
 echo "==> Config"
-if ! py archive "$CHOSEN" | remote 'mkdir -p ~/.claude && tar -x -f - -C ~/.claude --no-same-owner'; then
+if [ "$(py count "$CHOSEN")" = 0 ]; then
+  echo "    nothing to copy"
+elif ! py archive "$CHOSEN" | remote 'mkdir -p ~/.claude && tar -x -f - -C ~/.claude --no-same-owner'; then
   echo "!! Copying the config failed, so nothing else was sent. Fix the error above and run this again." >&2
   exit 1
 fi
@@ -499,7 +531,13 @@ else
 fi
 
 echo
-PUSH_BOX_WORKSPACE=$(remote 'ls -1 ~/Workspace 2>/dev/null' </dev/null || true)
-export PUSH_BOX_WORKSPACE
+# Which of the ~/Workspace paths the copied files name exist on the box, so the
+# report flags only the ones that don't.
+refs=$(py workspace-refs "$CHOSEN")
+PUSH_BOX_PRESENT=
+# shellcheck disable=SC2016 # $HOME and $p expand on the box
+[ -z "$refs" ] || PUSH_BOX_PRESENT=$(printf '%s\n' "$refs" |
+  remote 'while IFS= read -r p; do [ ! -e "$HOME/$p" ] || printf "%s\n" "$p"; done' || true)
+export PUSH_BOX_PRESENT
 py report "$CHOSEN"
 exit "$failed"

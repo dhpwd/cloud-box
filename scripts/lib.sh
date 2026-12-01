@@ -227,7 +227,7 @@ print_push_line() {
   # assume-unchanged can't hide.
   blob=$(git -C "$CLOUD_BOX_DIR" rev-parse "$commit:laptop/push.sh" 2>/dev/null || true)
   if [ -z "$blob" ] || [ "$(git -C "$CLOUD_BOX_DIR" hash-object --no-filters laptop/push.sh 2>/dev/null)" != "$blob" ]; then
-    echo "    !! laptop/push.sh here differs from $commit, so there is no line for the laptop. Commit and push the change, or undo it with: t=\$(mktemp $(printf '%q' "$CLOUD_BOX_DIR/laptop/push.sh.XXXXXX")) && git -C $(printf '%q' "$CLOUD_BOX_DIR") show HEAD:laptop/push.sh >\"\$t\" && chmod 755 \"\$t\" && mv \"\$t\" $(printf '%q' "$CLOUD_BOX_DIR/laptop/push.sh") || rm -f \"\$t\""
+    echo "    !! laptop/push.sh here differs from $commit, so there is no line for the laptop. Commit and push the change, or undo it with: t=\$(mktemp $(printf '%q' "$CLOUD_BOX_DIR/laptop/push.sh.XXXXXX")) && git -C $(printf '%q' "$CLOUD_BOX_DIR") show HEAD:laptop/push.sh >\"\$t\" && chmod 755 \"\$t\" && mv \"\$t\" $(printf '%q' "$CLOUD_BOX_DIR/laptop/push.sh") || { rm -f \"\$t\"; false; }"
     return 0
   fi
   [ "$CLOUD_BOX_DIR" = /opt/cloud-box ] || box_repo="BOX_REPO=$(printf '%q' "$CLOUD_BOX_DIR") "
