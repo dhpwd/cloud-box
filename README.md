@@ -75,7 +75,7 @@ ssh-copy-id -i <operator key>.pub root@<server ip>
 At this first connection, check the ED25519 fingerprint SSH shows against the one in the delivery email before accepting it. Connect without `-o BatchMode=yes`, which fails on a new host key. Then check the key works on its own, and only then delete the message that held the password:
 
 ```bash
-ssh -i <operator key> -o PasswordAuthentication=no root@<server ip> true
+ssh -S none -i <operator key> -o IdentitiesOnly=yes -o PreferredAuthentications=publickey root@<server ip> true
 ```
 
 ```bash
@@ -175,7 +175,7 @@ scp -r <folder on the laptop> <box user>@<box name>:<where it goes, such as Work
 `04-connectors.sh` ends by listing each connector's status and the sign-ins still needed. The operator starts each one in their own box-user session, and the owner completes it in their browser:
 
 - A claude.ai connector: `claude mcp login "claude.ai <Name>" --no-browser`, then the owner opens the link it prints
-- Any other connector that needs a browser sign-in: run `claude`, then `/mcp`, choose it and follow the steps. Where it asks for a code to be pasted back, the owner does that in their own box-user session, as for Claude's sign-in
+- Any other connector that needs a browser sign-in: run `claude`, then `/mcp`, choose it and follow the steps. A sign-in that asks for a code or address to be pasted back waits in the session that started it, so the owner starts that one in their own box-user session, as for Claude's sign-in. If the prompt appears in the operator's session, cancel it there and start again in the owner's
 
 Then the operator runs the trust step, once per repo in `RC_REPOS`, in a terminal as the box user. Under systemd a Remote Control server can't ask its first-run questions and exits instead, so they are answered here:
 

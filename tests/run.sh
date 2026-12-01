@@ -43,18 +43,29 @@ stub() {
 for c in apt apt-get pre-commit journalctl scp logger hostnamectl; do stub "$c"; done
 stub npm 'case "$1 $2" in "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;; esac'
 stub pnpm '[ "$1" = install ] || exit 0
-mkdir -p node_modules
+[ -z "${STUB_PNPM_FAIL:-}" ] || exit 1
+m=$(sed -n "s/^modules-dir=//p" .npmrc 2>/dev/null)
+m=${m:-node_modules}
+mkdir -p "$m"
+if [ -n "${STUB_PNPM_YAML:-}" ]; then
+  printf "layoutVersion: 5\nignoredBuilds:\n  - %s\nincluded:\n  dependencies: true\n" "$STUB_PNPM_YAML" >"$m/.modules.yaml"
+  exit 0
+fi
 if [ -n "${STUB_PNPM_IGNORED:-}" ]; then
-  jq -n --arg s "$STUB_PNPM_IGNORED" "{ignoredBuilds: (\$s | split(\" \"))}" >node_modules/.modules.yaml
+  jq -n --arg s "$STUB_PNPM_IGNORED" "{ignoredBuilds: (\$s | split(\" \"))}" >"$m/.modules.yaml"
   echo "  ╰─▶ Ignored build scripts: $STUB_PNPM_IGNORED"
   exit 1
 fi
-echo "{}" >node_modules/.modules.yaml'
+echo "{}" >"$m/.modules.yaml"'
 stub bun 'case "$1 $2" in
   "pm untrusted") printf "%s\n" "${STUB_BUN_UNTRUSTED:-}" ;;
   "install --frozen-lockfile") exit "${STUB_BUN_INSTALL:-0}" ;;
 esac'
-stub npx 'exit "${STUB_NPX_INSTALL:-0}"'
+stub npx 'case "$*" in
+  *pnpm@*" install "*) shift 2; exec pnpm "$@" ;;
+  *bun@*" pm untrusted"*) printf "%s\n" "${STUB_BUN_UNTRUSTED:-}"; exit 0 ;;
+esac
+exit "${STUB_NPX_INSTALL:-0}"'
 printf '#!/bin/bash\n[ "$*" != "-w 60 8" ] || touch "$STUB_DIR/keys-lock-tried"\nexec /usr/bin/flock "$@"\n' >"$STUBS/flock"
 chmod +x "$STUBS/flock"
 stub ufw 'case "$1 $2" in "--force reset")
@@ -110,7 +121,7 @@ esac'
 # Records each call: its arguments in <n>.args and its standard input in <n>.in.
 stub ssh 'd="$STUB_DIR/ssh"; mkdir -p "$d"; n=$(ls "$d" | wc -l); printf "%s\n" "$*" >"$d/$n.args"; cat >"$d/$n.in"
 case $* in *"${STUB_SSH_FAIL:-no call matches this}"*) exit 1 ;; esac
-case $* in *IFS*read*) printf "%s\n" "${STUB_BOX_PRESENT:-}" ;; esac'
+case $* in *IFS*read*) printf "%s\n" "${STUB_BOX_PRESENT:-}" | grep -Fx -f "$d/$n.in" || true ;; esac'
 # Keeps registrations as files, one per server, and lists them the way the real
 # `claude mcp list` does: with each server's URL or full command line.
 stub claude 'reg="$STUB_DIR/claude-registry"; mkdir -p "$reg"
@@ -400,7 +411,7 @@ fi
 # What ran without review is information: the install still counts.
 repo_fixture app package-lock.json
 out=$(repos STUB_NPM_SCRIPTS='{"allowScripts": [{"name": "prisma", "changes": [{"key": "prisma@6.1.0", "change": "pending"}, {"key": "esbuild@0.25.0", "change": "pending"}]}, {"name": "ok", "changes": [{"key": "ok@1.0.0", "change": "allowed"}]}]}') && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] || [[ $out != *"==> For information: these ran dependencies' install scripts without review"*"app (npm): prisma@6.1.0, esbuild@0.25.0"* ]] ||
+if [ "$rc" -ne 0 ] || [[ $out != *"==> For information: dependencies' install scripts no one has reviewed"*"app (npm): prisma@6.1.0, esbuild@0.25.0"* ]] ||
   [[ $out != *"==> Done"* ]] || grep -q 'install-scripts approve' "$LOG"; then
   bad "03-repos.sh lists the install scripts npm ran without review, for information" "$out"
 else
@@ -415,27 +426,45 @@ else
 fi
 repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@9.15.9"}'
 out=$(repos) && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] || [[ $out != *"app (pnpm): 9.15.9 runs every dependency's install scripts"* ]] || [[ $out != *"==> Done"* ]]; then
+if [ "$rc" -ne 0 ] || [[ $out != *"app (pnpm): 9.15.9 runs dependencies' install scripts by default"* ]] || [[ $out != *"==> Done"* ]]; then
   bad "03-repos.sh says a pin to pnpm before 10 runs install scripts, for information" "$out"
 else
   ok "03-repos.sh says a pin to pnpm before 10 runs install scripts, for information"
 fi
+repo_fixture app pnpm-lock.yaml
+mkdir -p "$T/home/Workspace/app/node_modules"
+echo '{"ignoredBuilds": ["old@1.0.0"]}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
+touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+if out=$(repos STUB_PNPM_FAIL=1) || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]] || [[ $out == *"old@1.0.0"* ]]; then
+  bad "03-repos.sh reports a failed pnpm install as failed, not from an older inventory" "$out"
+else
+  ok "03-repos.sh reports a failed pnpm install as failed, not from an older inventory"
+fi
 # What was skipped needs the owner, with the repo's pinned manager's command.
-for case in pnpm pnpm-pinned bun bun-workspace; do
+for case in pnpm pnpm-pinned pnpm-modules-dir pnpm-yaml bun bun-pinned bun-workspace; do
   case $case in
     pnpm) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0 sharp@0.33.0') && rc=0 || rc=$?
       want="app (pnpm): esbuild@0.25.0, sharp@0.33.0. Approve the ones the owner trusts with: pnpm approve-builds, then pnpm install --frozen-lockfile" ;;
     pnpm-pinned) repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@12.2.0"}'
-      mkdir -p "$T/home/Workspace/app/node_modules"
-      echo '{"ignoredBuilds": ["esbuild@0.25.0"]}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
-      out=$(repos) && rc=0 || rc=$?
+      out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0') && rc=0 || rc=$?
       want="app (pnpm): esbuild@0.25.0. Approve the ones the owner trusts with: npx --yes pnpm@12.2.0 approve-builds, then npx --yes pnpm@12.2.0 install --frozen-lockfile" ;;
+    pnpm-modules-dir) repo_fixture app pnpm-lock.yaml
+      echo "modules-dir=vendor" >"$T/home/Workspace/app/.npmrc"
+      out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0. Approve" ;;
+    pnpm-yaml) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_YAML='esbuild@0.25.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0. Approve" ;;
+    bun-pinned) repo_fixture app bun.lock '{"packageManager": "bun@1.4.2"}'
+      out=$(repos STUB_BUN_UNTRUSTED=$'./node_modules/core-js @3.40.0\n » [postinstall]: node x') && rc=0 || rc=$?
+      grep -q '^npx --yes bun@1.4.2 pm untrusted' "$LOG" || out="pm untrusted not run with the pinned bun"$'\n'"$out"
+      want="app (bun): core-js@3.40.0. Approve the ones the owner trusts with: npx --yes bun@1.4.2 pm trust <pkg>" ;;
     bun) repo_fixture app bun.lock; out=$(repos STUB_BUN_UNTRUSTED=$'bun pm untrusted v1.4.2\n\n./node_modules/core-js @3.40.0\n » [postinstall]: node x\n\n./node_modules/protobufjs @7.4.0\n » [postinstall]: node y') && rc=0 || rc=$?
       want="app (bun): core-js@3.40.0, protobufjs@7.4.0. Approve the ones the owner trusts with: bun pm trust <pkg>" ;;
     bun-workspace) repo_fixture app bun.lock '{"workspaces": ["packages/*"]}'; out=$(repos) && rc=0 || rc=$?
-      want="app (bun): unknown, as bun pm untrusted at the root misses the workspaces' dependencies" ;;
+      want="app (bun): unknown, as bun lists no skipped install scripts for workspaces' dependencies" ;;
   esac
   if [ "$rc" -eq 0 ] || [[ $out != *"==> Needs the owner"*"$want"* ]] || [[ $out == *"==> Done"* ]] || [[ $out == *"Fix these"* ]] ||
+    [[ $out == "pm untrusted not run"* ]] ||
     grep -qE 'install-scripts approve|approve-builds|pm trust' "$LOG"; then
     bad "03-repos.sh lists the install scripts $case skipped for the owner, approves none and doesn't report success" "$out"
   else
@@ -572,8 +601,8 @@ c=$(ssh_call_with tar)
 members=
 [ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
 if [ -z "$c" ] || grep -qE '^skills/(synced|\.trash)|trashlink' <<<"$members" ||
-  [[ $out != *"skills/synced: claude.ai's synced skills"* ]] || [[ $out != *"skills/.trash: Claude Code's deleted skills"* ]] ||
-  [[ $out != *"skills/good/trashlink: Claude Code's deleted skills"* ]]; then
+  [[ $out != *"skills/synced: points into claude.ai's synced skills"* ]] || [[ $out != *"skills/.trash: points into Claude Code's deleted skills"* ]] ||
+  [[ $out != *"skills/good/trashlink: points into Claude Code's deleted skills"* ]]; then
   bad "push.sh leaves out skills/synced and skills/.trash, and names them" "$out"$'\n'"$members"
 elif [[ $out == *"@~/Workspace/cli-agents/shared/coding.md"* ]] || [[ $out != *"@~/Workspace/cli-agents/missing.md"* ]] ||
   [[ $out != *"@~/Workspace/not-on-box/notes.md"* ]]; then

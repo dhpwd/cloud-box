@@ -149,7 +149,7 @@ FORBIDDEN_DIRS = [(ident(d), why) for d, why in [
     (os.path.join(CLAUDE, "plugins"), "~/.claude/plugins"),
     (os.path.join(HOME, ".ssh"), "~/.ssh"),
     (os.path.join(CLAUDE, "backups"), "~/.claude/backups"),
-] + [(os.path.join(CLAUDE, e), "the excluded ~/.claude/" + e) for e in excludes] if ident(d)]
+] + [(os.path.join(CLAUDE, n), why) for n, why in NOT_COPIED.items()] + [(os.path.join(CLAUDE, e), "the excluded ~/.claude/" + e) for e in excludes] if ident(d)]
 
 
 def forbidden(rp):
@@ -187,10 +187,6 @@ def collect():
             dropped.append((name, "a broken symlink"))
             return
         rp = real(lp)
-        for n, why in NOT_COPIED.items():
-            if under(rp, real(os.path.join(CLAUDE, n))):
-                dropped.append((name, why))
-                return
         why = forbidden(rp)
         if why:
             dropped.append((name, "points into " + why))
