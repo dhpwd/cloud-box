@@ -40,7 +40,15 @@ stub() {
   chmod +x "$STUBS/$1"
 }
 
-for c in apt apt-get bun pnpm npm pre-commit journalctl scp logger; do stub "$c"; done
+for c in apt apt-get pre-commit journalctl scp logger hostnamectl; do stub "$c"; done
+stub npm 'case "$1 $2" in "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;; esac'
+stub pnpm '[ "$1" = install ] || exit 0
+[ -z "${STUB_PNPM_IGNORED:-}" ] || { echo "  ╰─▶ Ignored build scripts: $STUB_PNPM_IGNORED"; exit 1; }'
+stub bun 'case "$1 $2" in
+  "pm untrusted") printf "%s\n" "${STUB_BUN_UNTRUSTED:-}" ;;
+  "install --frozen-lockfile") exit "${STUB_BUN_INSTALL:-0}" ;;
+esac'
+stub npx
 printf '#!/bin/bash\n[ "$*" != "-w 60 8" ] || touch "$STUB_DIR/keys-lock-tried"\nexec /usr/bin/flock "$@"\n' >"$STUBS/flock"
 chmod +x "$STUBS/flock"
 stub ufw 'case "$1 $2" in "--force reset")
@@ -95,7 +103,8 @@ stub gh 'case "$1 $2" in
 esac'
 # Records each call: its arguments in <n>.args and its standard input in <n>.in.
 stub ssh 'd="$STUB_DIR/ssh"; mkdir -p "$d"; n=$(ls "$d" | wc -l); printf "%s\n" "$*" >"$d/$n.args"; cat >"$d/$n.in"
-case $* in *"${STUB_SSH_FAIL:-no call matches this}"*) exit 1 ;; esac'
+case $* in *"${STUB_SSH_FAIL:-no call matches this}"*) exit 1 ;; esac
+case $* in *ls*-1*Workspace*) printf "%s\n" "${STUB_BOX_WORKSPACE:-}" ;; esac'
 # Keeps registrations as files, one per server, and lists them the way the real
 # `claude mcp list` does: with each server's URL or full command line.
 stub claude 'reg="$STUB_DIR/claude-registry"; mkdir -p "$reg"
@@ -187,6 +196,41 @@ expect_refusal "a repeated local directory is refused" "the local directory 'app
 expect_refusal "an absolute local directory is refused" "is an absolute path" REPOS="/srv/app=org/app" bash "$REPO/scripts/03-repos.sh"
 expect_refusal "a local directory with '/' is refused" "contains '/'" REPOS="a/b=org/app" bash "$REPO/scripts/03-repos.sh"
 expect_refusal "a local directory with '..' is refused" "contains '..'" REPOS="..=org/app" bash "$REPO/scripts/03-repos.sh"
+expect_refusal "a BOX_HOSTNAME that isn't a hostname is refused" "BOX_HOSTNAME=Box_1: use lower-case letters" \
+  BOX_HOSTNAME=Box_1 bash "$REPO/scripts/03-repos.sh"
+
+# The hostname and automatic reboots, which 01-base.sh sets through lib.sh.
+fresh_home
+printf '127.0.0.1\tlocalhost\n127.0.1.1\tv2202511123456789.example.net v2202511123456789\n::1\tlocalhost\n' >"$T/hosts"
+: >"$LOG"
+run HOSTS_FILE="$T/hosts" bash -c '. "$1" && read_inputs && set_box_hostname && set_box_hostname' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if [ "$(grep -c '^127\.0\.1\.1' "$T/hosts")" != 1 ] || ! grep -qx $'127.0.1.1\tcloud-box' "$T/hosts" ||
+  ! grep -qx $'127.0.0.1\tlocalhost' "$T/hosts" || ! grep -q '^hostnamectl set-hostname cloud-box$' "$LOG"; then
+  bad "base sets the hostname to cloud-box and maps it in /etc/hosts once" "$(cat "$T/hosts" "$LOG")"
+else
+  ok "base sets the hostname to cloud-box and maps it in /etc/hosts once"
+fi
+run HOSTS_FILE="$T/hosts" BOX_HOSTNAME=box-1 bash -c '. "$1" && read_inputs && set_box_hostname' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if ! grep -qx $'127.0.1.1\tbox-1' "$T/hosts" || grep -q 'cloud-box' "$T/hosts"; then
+  bad "base sets the hostname BOX_HOSTNAME names" "$(cat "$T/hosts")"
+else
+  ok "base sets the hostname BOX_HOSTNAME names"
+fi
+mkdir -p "$T/apt"
+run APT_CONF_D="$T/apt" bash -c '. "$1" && read_inputs && write_auto_reboot && write_auto_reboot' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if [ "$(cat "$T/apt/52cloud-box-reboot" 2>/dev/null)" != $'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";' ]; then
+  bad "base turns on automatic reboots at 04:00 for security updates" "$(cat "$T/apt/52cloud-box-reboot" 2>&1)"
+else
+  ok "base turns on automatic reboots at 04:00 for security updates"
+fi
+rm -rf "$T/apt" "$T/hosts"
+# 01-base.sh runs only on a real host, so its calls are checked as text.
+if ! grep -qx 'set_box_hostname' "$REPO/scripts/01-base.sh" || ! grep -qx 'write_auto_reboot' "$REPO/scripts/01-base.sh"; then
+  bad "01-base.sh sets the hostname and turns on automatic reboots" "$(grep -n 'set_box_hostname\|write_auto_reboot' "$REPO/scripts/01-base.sh")"
+else
+  ok "01-base.sh sets the hostname and turns on automatic reboots"
+fi
+
 expect_refusal "an RC_REPOS entry missing from REPOS is refused" "'web' is not a local directory in REPOS" \
   RC_REPOS="app web" bash "$REPO/scripts/05-remote-control.sh"
 
@@ -306,6 +350,62 @@ else
   ok "03-repos.sh names a failed pull and installs nothing on top of it"
 fi
 
+# ---- 03-repos.sh: package managers ------------------------------------------
+
+repo_fixture() { # <dir> <lockfile> [package.json]
+  fresh_home
+  mkdir -p "$T/home/Workspace/$1/.git"
+  touch "$T/home/Workspace/$1/$2"
+  [ -z "${3:-}" ] || printf '%s\n' "$3" >"$T/home/Workspace/$1/package.json"
+  : >"$LOG"
+}
+repos() { run REPOS="app=org/app" "$@" bash "$REPO/scripts/03-repos.sh" 2>&1; }
+
+repo_fixture app bun.lock '{"packageManager": "bun@1.4.2+sha512.abc"}'
+out=$(repos) || true
+if ! grep -q '^npx --yes bun@1.4.2 install --frozen-lockfile' "$LOG" || grep -q '^bun install' "$LOG"; then
+  bad "03-repos.sh installs with the bun version a repo's packageManager pins" "$(cat "$LOG")"
+else
+  ok "03-repos.sh installs with the bun version a repo's packageManager pins"
+fi
+repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@12.2.0"}'
+out=$(repos) || true
+if ! grep -q '^npx --yes pnpm@12.2.0 install --frozen-lockfile' "$LOG"; then
+  bad "03-repos.sh installs with the pnpm version a repo's packageManager pins" "$(cat "$LOG")"
+else
+  ok "03-repos.sh installs with the pnpm version a repo's packageManager pins"
+fi
+repo_fixture app bun.lock
+if out=$(repos STUB_BUN_INSTALL=1); then
+  bad "03-repos.sh names a frozen install that failed: exited 0" "$out"
+elif [[ $out != *"app: bun install --frozen-lockfile failed. If the lockfile was written by another bun version, add \"packageManager\": \"bun@<that version>\" to its package.json, or ask a session in app to install its dependencies"* ]]; then
+  bad "03-repos.sh names a frozen install that failed, and what to do" "$out"
+else
+  ok "03-repos.sh names a frozen install that failed, and what to do"
+fi
+for pm in npm pnpm bun; do
+  case $pm in
+    npm) repo_fixture app package-lock.json; out=$(repos STUB_NPM_SCRIPTS='{"allowScripts": [{"name": "prisma", "changes": [{"key": "prisma@6.1.0", "change": "pending"}, {"key": "esbuild@0.25.0", "change": "pending"}]}, {"name": "ok", "changes": [{"key": "ok@1.0.0", "change": "allowed"}]}]}') && rc=0 || rc=$?
+      want="app (npm): prisma@6.1.0, esbuild@0.25.0" ;;
+    pnpm) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0, sharp@0.33.0.') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0, sharp@0.33.0" ;;
+    bun) repo_fixture app bun.lock; out=$(repos STUB_BUN_UNTRUSTED=$'bun pm untrusted v1.4.2\n\n./node_modules/core-js @3.40.0\n » [postinstall]: node x\n\n./node_modules/protobufjs @7.4.0\n » [postinstall]: node y') && rc=0 || rc=$?
+      want="app (bun): core-js@3.40.0, protobufjs@7.4.0" ;;
+  esac
+  if [ "$rc" -eq 0 ] || [[ $out != *"$want"* ]] || [[ $out == *"==> Done"* ]] || [[ $out == *"Fix these"* ]] ||
+    grep -qE 'install-scripts approve|approve-builds|pm trust' "$LOG"; then
+    bad "03-repos.sh lists the install scripts $pm skipped for the owner, approves none and doesn't report success" "$out"
+  else
+    ok "03-repos.sh lists the install scripts $pm skipped for the owner, approves none and doesn't report success"
+  fi
+done
+repo_fixture app package-lock.json
+if out=$(repos STUB_NPM_SCRIPTS='not json') || [[ $out != *"app (npm): unknown, as npm install-scripts ls failed"* ]]; then
+  bad "03-repos.sh doesn't report success when npm's skipped scripts can't be read" "$out"
+else
+  ok "03-repos.sh doesn't report success when npm's skipped scripts can't be read"
+fi
+
 # ---- laptop/push.sh ----------------------------------------------------------
 
 SENTINEL=SENTINEL999
@@ -423,6 +523,23 @@ if [[ $out == *"skills/good/notes  -> $T/elsewhere/notes.md"* ]]; then
   ok "push.sh previews a symlink inside a skill with its target"
 else
   bad "push.sh previews a symlink inside a skill with its target" "$out"
+fi
+push_fixture
+mkdir -p "$T/home/.claude/skills/synced/from-web" "$T/home/.claude/skills/.trash/old"
+echo "synced" >"$T/home/.claude/skills/synced/from-web/SKILL.md"
+echo "deleted" >"$T/home/.claude/skills/.trash/old/SKILL.md"
+printf '@~/Workspace/cli-agents/shared/coding.md\n@~/Workspace/not-on-box/notes.md\n' >>"$T/home/.claude/CLAUDE.md"
+out=$(printf 'yes\n' | run STUB_BOX_WORKSPACE=$'cli-agents\napp' bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ] || grep -qE '^skills/(synced|\.trash)' <<<"$members" ||
+  [[ $out != *"skills/synced: claude.ai's synced skills"* ]] || [[ $out != *"skills/.trash: Claude Code's deleted skills"* ]]; then
+  bad "push.sh leaves out skills/synced and skills/.trash, and names them" "$out"$'\n'"$members"
+elif [[ $out == *"@~/Workspace/cli-agents/shared/coding.md"* ]] || [[ $out != *"@~/Workspace/not-on-box/notes.md"* ]]; then
+  bad "push.sh doesn't flag a path inside a folder the box has in ~/Workspace" "$out"
+else
+  ok "push.sh leaves out skills/synced and skills/.trash, and doesn't flag a path inside a folder the box has in ~/Workspace"
 fi
 push_fixture
 rm "$T/home/.claude.json"

@@ -126,10 +126,12 @@ CONF
 
   cat <<MSG
 
-Public SSH is closed. Netcup has no cloud firewall in front of the box, so ufw
-above is the whole firewall – there is no second layer to configure, and none to
-fall back on if these rules are wrong. Tailscale adds firewall chains of its own
-beside ufw's, which 06-handover.sh prints in full.
+Public SSH is closed. Netcup's control-panel firewall (Firewall Policies)
+accepts all incoming traffic by default, allows ping, and blocks outgoing SMTP,
+SMTPS and submission, so ufw above is the only inbound filter, with nothing to
+fall back on if these rules are wrong. An agent can't send mail over SMTP.
+Tailscale adds firewall chains of its own beside ufw's, which 06-handover.sh
+prints in full.
 
 Way back in if the tailnet breaks: the Netcup control panel's remote console.
 MSG

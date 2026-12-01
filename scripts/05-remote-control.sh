@@ -172,7 +172,7 @@ done
 cat <<'MSG'
 
 In the Claude app: Code → new session → pick the box's environment for the repo.
-Every server opened one session when it started. Ending those in the app frees
-their memory (README, step 8).
+A server opens one session in its repo the first time it starts. Ending those
+in the app frees their memory (README, step 8).
 Logs: journalctl --user -u claude-rc@<repo> -f
 MSG

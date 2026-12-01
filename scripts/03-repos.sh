@@ -41,6 +41,50 @@ pre-commit init-templatedir "$HOME/.git-template" >/dev/null
 
 failed=()
 review=()
+blocked=()
+
+# One repo's frozen install, with the manager its lockfile names. A lockfile
+# written by another version of bun or pnpm can fail a frozen install, so the
+# version the repo's packageManager field pins is the one run. The install
+# scripts the manager skipped are listed for the owner to approve, never
+# approved here: approving them all would undo the managers' protection.
+install_node() {
+  local dir=$1 path=$2 pm=$3 pinned log list rc=0 skipped=
+  local run=("$pm") args=(install --frozen-lockfile)
+  [ "$pm" != npm ] || args=(ci)
+  pinned=$(jq -r '.packageManager // empty' "$path/package.json" 2>/dev/null || true)
+  pinned=${pinned%%+*}
+  case $pinned in "$pm"@[0-9]*) [ "$pm" = npm ] || run=(npx --yes "$pinned") ;; *) pinned= ;; esac
+  log=$(mktemp)
+  (cd "$path" && "${run[@]}" "${args[@]}") 2>&1 | tee "$log" || rc=$?
+  case $pm in
+    npm)
+      if [ "$rc" -eq 0 ]; then
+        list=$(cd "$path" && npm install-scripts ls --json 2>/dev/null) &&
+          skipped=$(jq -er '[.allowScripts[]?.changes[]? | select(.change == "pending") | .key] | join(", ")' <<<"$list") ||
+          skipped="unknown, as npm install-scripts ls failed: run it in the repo"
+      fi ;;
+    pnpm)
+      skipped=$(sed -n 's/.*Ignored build scripts: *//p' "$log" | head -1)
+      skipped=${skipped%.} ;;
+    bun)
+      if [ "$rc" -eq 0 ]; then
+        if list=$(cd "$path" && bun pm untrusted 2>/dev/null); then
+          skipped=$(sed -n 's#^\./node_modules/\(.*\) @\(.*\)$#\1@\2#p' <<<"$list" | paste -sd, - | sed 's/,/, /g')
+        else
+          skipped="unknown, as bun pm untrusted failed: run it in the repo"
+        fi
+      fi ;;
+  esac
+  rm -f "$log"
+  if [ -n "$skipped" ]; then
+    blocked+=("$dir ($pm): $skipped")
+  elif [ "$rc" -ne 0 ] && [ "$pm" != npm ] && [ -z "$pinned" ]; then
+    failed+=("$dir: ${run[*]} ${args[*]} failed. If the lockfile was written by another $pm version, add \"packageManager\": \"$pm@<that version>\" to its package.json, or ask a session in $dir to install its dependencies")
+  elif [ "$rc" -ne 0 ]; then
+    failed+=("$dir: ${run[*]} ${args[*]} failed")
+  fi
+}
 
 for i in "${!REPO_DIRS[@]}"; do
   dir=${REPO_DIRS[$i]}
@@ -65,20 +109,18 @@ for i in "${!REPO_DIRS[@]}"; do
     (cd "$path" && pre-commit install >/dev/null) || failed+=("$dir: pre-commit install failed")
   fi
 
-  # Frozen installs with the manager the lockfile names, so the lockfile is
-  # never rewritten and a package.json that disagrees with it fails here.
-  node_cmd=()
-  if [ -f "$path/bun.lock" ] || [ -f "$path/bun.lockb" ]; then node_cmd=(bun install --frozen-lockfile)
-  elif [ -f "$path/pnpm-lock.yaml" ]; then node_cmd=(pnpm install --frozen-lockfile)
-  elif [ -f "$path/package-lock.json" ]; then node_cmd=(npm ci)
+  # Frozen installs, so the lockfile is never rewritten and a package.json that
+  # disagrees with it fails here.
+  node_pm=
+  if [ -f "$path/bun.lock" ] || [ -f "$path/bun.lockb" ]; then node_pm=bun
+  elif [ -f "$path/pnpm-lock.yaml" ]; then node_pm=pnpm
+  elif [ -f "$path/package-lock.json" ]; then node_pm=npm
   fi
-  if [ ${#node_cmd[@]} -gt 0 ]; then
-    (cd "$path" && "${node_cmd[@]}") || failed+=("$dir: ${node_cmd[*]} failed")
-  fi
+  [ -z "$node_pm" ] || install_node "$dir" "$path" "$node_pm"
   if [ -f "$path/uv.lock" ]; then
     (cd "$path" && uv sync --frozen) || failed+=("$dir: uv sync --frozen failed")
   fi
-  [ ${#node_cmd[@]} -gt 0 ] || [ -f "$path/uv.lock" ] || review+=("$dir")
+  [ -n "$node_pm" ] || [ -f "$path/uv.lock" ] || review+=("$dir")
 done
 
 if [ ${#review[@]} -gt 0 ]; then
@@ -88,10 +130,26 @@ if [ ${#review[@]} -gt 0 ]; then
   printf '    %s\n' "${review[@]}"
 fi
 
+if [ ${#blocked[@]} -gt 0 ]; then
+  echo
+  echo "==> Needs the owner: these repos' package managers skipped the install scripts"
+  echo "    below, so the repos may not work until the owner approves the ones they"
+  echo "    trust, in the repo, and installs again:"
+  echo "      npm:  npm install-scripts approve <pkg>, then npm ci"
+  echo "      pnpm: pnpm approve-builds, then pnpm install --frozen-lockfile"
+  echo "      bun:  bun pm trust <pkg>"
+  printf '    %s\n' "${blocked[@]}"
+fi
+
 if [ ${#failed[@]} -gt 0 ]; then
   echo
   echo "!! Not finished. Fix these, then run this script again:" >&2
   printf '!!   %s\n' "${failed[@]}" >&2
+  exit 1
+fi
+if [ ${#blocked[@]} -gt 0 ]; then
+  echo
+  echo "!! Not finished: the install scripts above wait for the owner's approval." >&2
   exit 1
 fi
 

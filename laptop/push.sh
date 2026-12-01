@@ -81,6 +81,14 @@ CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 TOP_FILES = ["CLAUDE.md", "settings.json", "keybindings.json"]
 TOP_DIRS = ["skills", "agents", "commands", "rules", "output-styles", "hooks"]
 SKIP = {".DS_Store", ".git", "node_modules", "__pycache__"}
+# Claude Code writes these itself, on the box as on the laptop.
+NOT_COPIED = {
+    "skills/synced": "claude.ai's synced skills, which Claude Code on the box fetches itself",
+    "skills/.trash": "Claude Code's deleted skills",
+}
+# The folders in the box user's ~/Workspace, read from the box before the
+# report: a path inside one of them loads there too.
+BOX_WORKSPACE = [d for d in os.environ.get("PUSH_BOX_WORKSPACE", "").splitlines() if d]
 HISTORY = re.compile(r"^(history\.jsonl|\.?[A-Za-z0-9_]*history|.+\.history)$", re.I)
 MANIFEST = os.environ.get("PUSH_MANIFEST", "")
 STAGE = os.environ.get("PUSH_STAGE", "")
@@ -172,6 +180,9 @@ def collect():
     sent, dropped = [], []
 
     def add(lp, name, stack):
+        if name in NOT_COPIED:
+            dropped.append((name, NOT_COPIED[name]))
+            return
         if any(under(name, e) for e in excludes):
             dropped.append((name, "excluded"))
             return
@@ -330,6 +341,11 @@ def landed(path, names):
     return any(under(n, rel) for n in names)
 
 
+def on_box(path):
+    """True if a laptop path is inside a folder the box user has in ~/Workspace."""
+    return any(under(os.path.normpath(path), os.path.join(HOME, "Workspace", d)) for d in BOX_WORKSPACE)
+
+
 def expand(p, base):
     for prefix in ("~/", "$HOME/", "${HOME}/"):
         if p.startswith(prefix):
@@ -355,7 +371,7 @@ def report():
         hits += [(m.group(0), m.group(0)) for m in HOMEPATH.finditer(text)]
         for shown_as, path in hits:
             target = os.path.normpath(expand(path, base))
-            if target not in seen and not landed(target, names):
+            if target not in seen and not landed(target, names) and not on_box(target):
                 seen.add(target)
                 found.append(shown_as)
         if found:
@@ -369,7 +385,7 @@ def report():
         for n in users:
             print("  " + n)
     if outside:
-        print("\nImport or name a path outside what was sent, which loads nothing on the box. Fix by hand:")
+        print("\nImport or name a path that wasn't sent and isn't in a folder the box has in ~/Workspace, so it loads nothing there. Fix by hand:")
         for n, found in outside:
             more = " (+%d more)" % (len(found) - 5) if len(found) > 5 else ""
             print("  %s: %s%s" % (n, ", ".join(found[:5]), more))
@@ -483,5 +499,7 @@ else
 fi
 
 echo
+PUSH_BOX_WORKSPACE=$(remote 'ls -1 ~/Workspace 2>/dev/null' </dev/null || true)
+export PUSH_BOX_WORKSPACE
 py report "$CHOSEN"
 exit "$failed"
