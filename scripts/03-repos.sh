@@ -52,14 +52,18 @@ ran=()
 # and later and bun skip them, and those are listed for the owner to approve with
 # the repo's pinned manager, never approved here.
 install_node() {
-  local dir=$1 path=$2 pm=$3 pinned list mods inv stamp rc=0 skipped='' info='' approve=''
+  local dir=$1 path=$2 pm=$3 pinned list mods inv stamp log rc=0 skipped='' info='' approve='' ignored_err=''
   local run=("$pm") args=(install --frozen-lockfile)
   [ "$pm" != npm ] || args=(ci)
   pinned=$(jq -r '.packageManager // empty' "$path/package.json" 2>/dev/null || true)
   pinned=${pinned%%+*}
   case $pinned in "$pm"@[0-9]*) [ "$pm" = npm ] || run=(npx --yes "$pinned") ;; *) pinned= ;; esac
   stamp=$(mktemp)
-  (cd "$path" && "${run[@]}" "${args[@]}") || rc=$?
+  log=$(mktemp)
+  (cd "$path" && "${run[@]}" "${args[@]}") 2>&1 | tee "$log" || rc=$?
+  # pnpm 12 exits non-zero when it skipped build scripts, and on a re-run it
+  # does so without rewriting its inventory.
+  [ "$pm" != pnpm ] || [ "$rc" -eq 0 ] || ! grep -q ERR_PNPM_IGNORED_BUILDS "$log" || ignored_err=1
   case $pm in
     npm)
       if [ "$rc" -eq 0 ]; then
@@ -71,19 +75,23 @@ install_node() {
       if [[ $pinned =~ ^pnpm@[0-9]\. ]]; then
         info="${pinned#pnpm@} runs dependencies' install scripts by default"
       else
-        # pnpm records what it skipped in .modules.yaml, in node_modules unless
-        # the repo's .npmrc moves it: JSON from pnpm 11, YAML before. Only an
-        # inventory this install wrote says why this install ended as it did.
-        mods=$(sed -n 's/^[[:space:]]*modules-dir[[:space:]]*=[[:space:]]*//p' "$path/.npmrc" 2>/dev/null | tail -1 || true)
-        inv="$path/${mods:-node_modules}/.modules.yaml"
+        # pnpm records what it skipped in .modules.yaml, in the modules folder
+        # its own configuration names: JSON from pnpm 11, YAML before. A
+        # successful install that changed nothing leaves the last one in
+        # place, but after a failure only one this install wrote says why.
+        mods=$( (cd "$path" && "${run[@]}" config get modules-dir) 2>/dev/null || true)
+        [ -n "$mods" ] && [ "$mods" != undefined ] || mods=node_modules
+        inv="$path/$mods/.modules.yaml"
         approve="${run[*]} approve-builds, then ${run[*]} install --frozen-lockfile"
-        if [ ! -f "$inv" ] || [ ! "$inv" -nt "$stamp" ]; then
-          [ "$rc" -ne 0 ] || skipped="unknown, as this install wrote no ${mods:-node_modules}/.modules.yaml: run ${run[*]} ignored-builds in the repo"
+        if [ ! -f "$inv" ] || { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ] && [ ! "$inv" -nt "$stamp" ]; }; then
+          { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ]; } || skipped="unknown, as there is no $mods/.modules.yaml: run ${run[*]} ignored-builds in the repo"
         elif ! skipped=$(jq -r '(.ignoredBuilds // []) | join(", ")' "$inv" 2>/dev/null); then
-          if grep -q '^layoutVersion:' "$inv"; then
-            skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g')
+          # 4: only a block list, an empty flow list or no key is read as YAML.
+          if ! grep -q '^layoutVersion:' "$inv" || grep -Eq '^ignoredBuilds:[[:space:]]*[^[:space:][]' "$inv" ||
+            { grep -Eq '^ignoredBuilds:[[:space:]]*\[' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; }; then
+            skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
           else
-            skipped="unknown, as ${mods:-node_modules}/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
+            skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g')
           fi
         fi
       fi ;;
@@ -99,11 +107,14 @@ install_node() {
         skipped="unknown, as ${run[*]} pm untrusted failed: run it in the repo"
       fi ;;
   esac
-  rm -f "$stamp"
+  if [ -n "$ignored_err" ]; then
+    rc=0
+    [ -n "$skipped" ] || skipped="unknown, as pnpm reported skipped build scripts its inventory doesn't list: run ${run[*]} ignored-builds in the repo"
+  fi
+  rm -f "$stamp" "$log"
   [ -z "$info" ] || ran+=("$dir ($pm): $info")
-  if [ -n "$skipped" ]; then
-    blocked+=("$dir ($pm): $skipped. Approve the ones the owner trusts with: $approve")
-  elif [ "$rc" -ne 0 ] && [ "$pm" != npm ] && [ -n "$pinned" ]; then
+  [ -z "$skipped" ] || blocked+=("$dir ($pm): $skipped. Approve the ones the owner trusts with: $approve")
+  if [ "$rc" -ne 0 ] && [ "$pm" != npm ] && [ -n "$pinned" ]; then
     failed+=("$dir: ${run[*]} ${args[*]} failed. If the lockfile was written by another $pm version than the $pinned its package.json pins, correct the pin, or ask a session in $dir to install its dependencies")
   elif [ "$rc" -ne 0 ] && [ "$pm" != npm ]; then
     failed+=("$dir: ${run[*]} ${args[*]} failed. If the lockfile was written by another $pm version, add \"packageManager\": \"$pm@<that version>\" to its package.json, or ask a session in $dir to install its dependencies")
@@ -158,9 +169,9 @@ fi
 
 if [ ${#ran[@]} -gt 0 ]; then
   echo
-  echo "==> For information: dependencies' install scripts no one has reviewed. npm"
-  echo "    runs them unless the repo's .npmrc sets ignore-scripts, and pnpm before 10"
-  echo "    runs them by default, as on the owner's laptop:"
+  echo "==> For information: dependencies' install scripts no one has reviewed. npm,"
+  echo "    and pnpm before 10, run them by default unless a .npmrc or the environment"
+  echo "    sets ignore-scripts, as on the owner's laptop:"
   printf '    %s\n' "${ran[@]}"
 fi
 

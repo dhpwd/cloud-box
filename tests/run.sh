@@ -42,17 +42,26 @@ stub() {
 
 for c in apt apt-get pre-commit journalctl scp logger hostnamectl; do stub "$c"; done
 stub npm 'case "$1 $2" in "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;; esac'
-stub pnpm '[ "$1" = install ] || exit 0
+stub pnpm 'm=$(sed -n "s/^modules-dir=//p" .npmrc 2>/dev/null)
+if [ "$1 $2 $3" = "config get modules-dir" ]; then echo "${m:-undefined}"; exit 0; fi
+[ "$1" = install ] || exit 0
 [ -z "${STUB_PNPM_FAIL:-}" ] || exit 1
-m=$(sed -n "s/^modules-dir=//p" .npmrc 2>/dev/null)
+[ -z "${STUB_PNPM_NOOP:-}" ] || { echo "Already up to date"; exit 0; }
+[ -z "${STUB_PNPM_IGNORED_AGAIN:-}" ] || { echo "Error: ERR_PNPM_IGNORED_BUILDS"; exit 1; }
 m=${m:-node_modules}
 mkdir -p "$m"
 if [ -n "${STUB_PNPM_YAML:-}" ]; then
   printf "layoutVersion: 5\nignoredBuilds:\n  - %s\nincluded:\n  dependencies: true\n" "$STUB_PNPM_YAML" >"$m/.modules.yaml"
   exit 0
 fi
+if [ -n "${STUB_PNPM_YAML_FLOW:-}" ]; then
+  printf "layoutVersion: 5\nignoredBuilds: [%s]\n" "$STUB_PNPM_YAML_FLOW" >"$m/.modules.yaml"
+  exit 0
+fi
 if [ -n "${STUB_PNPM_IGNORED:-}" ]; then
   jq -n --arg s "$STUB_PNPM_IGNORED" "{ignoredBuilds: (\$s | split(\" \"))}" >"$m/.modules.yaml"
+  if [ -n "${STUB_PNPM_HOOKFAIL:-}" ]; then echo " ELIFECYCLE  Command failed: postinstall"; exit 1; fi
+  echo "Error: ERR_PNPM_IGNORED_BUILDS"
   echo "  ╰─▶ Ignored build scripts: $STUB_PNPM_IGNORED"
   exit 1
 fi
@@ -62,7 +71,7 @@ stub bun 'case "$1 $2" in
   "install --frozen-lockfile") exit "${STUB_BUN_INSTALL:-0}" ;;
 esac'
 stub npx 'case "$*" in
-  *pnpm@*" install "*) shift 2; exec pnpm "$@" ;;
+  *pnpm@*" install "* | *pnpm@*" config get "*) shift 2; exec pnpm "$@" ;;
   *bun@*" pm untrusted"*) printf "%s\n" "${STUB_BUN_UNTRUSTED:-}"; exit 0 ;;
 esac
 exit "${STUB_NPX_INSTALL:-0}"'
@@ -431,6 +440,44 @@ if [ "$rc" -ne 0 ] || [[ $out != *"app (pnpm): 9.15.9 runs dependencies' install
 else
   ok "03-repos.sh says a pin to pnpm before 10 runs install scripts, for information"
 fi
+for noop in '{}' '{"ignoredBuilds": ["esbuild@0.25.0"]}'; do
+  repo_fixture app pnpm-lock.yaml
+  mkdir -p "$T/home/Workspace/app/node_modules"
+  echo "$noop" >"$T/home/Workspace/app/node_modules/.modules.yaml"
+  touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+  out=$(repos STUB_PNPM_NOOP=1) && rc=0 || rc=$?
+  if [ "$noop" = '{}' ] && { [ "$rc" -ne 0 ] || [[ $out != *"==> Done"* ]]; }; then
+    bad "03-repos.sh reads the inventory a no-op pnpm install left in place" "$out"
+  elif [ "$noop" != '{}' ] && { [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]]; }; then
+    bad "03-repos.sh reads the inventory a no-op pnpm install left in place" "$out"
+  else
+    ok "03-repos.sh reads the inventory a no-op pnpm install left in place ($noop)"
+  fi
+done
+# pnpm 12 on a re-run: the skipped-builds error, with last run's inventory
+repo_fixture app pnpm-lock.yaml
+mkdir -p "$T/home/Workspace/app/node_modules"
+echo '{"ignoredBuilds": ["esbuild@0.25.0"]}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
+touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+out=$(repos STUB_PNPM_IGNORED_AGAIN=1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]] || [[ $out == *"Fix these"* ]]; then
+  bad "03-repos.sh lists pnpm's skipped builds on a re-run that leaves its inventory in place" "$out"
+else
+  ok "03-repos.sh lists pnpm's skipped builds on a re-run that leaves its inventory in place"
+fi
+repo_fixture app pnpm-lock.yaml
+out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0' STUB_PNPM_HOOKFAIL=1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]] || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]]; then
+  bad "03-repos.sh reports a failed pnpm install beside the builds it skipped" "$out"
+else
+  ok "03-repos.sh reports a failed pnpm install beside the builds it skipped"
+fi
+repo_fixture app pnpm-lock.yaml
+if out=$(repos STUB_PNPM_YAML_FLOW='sharp') || [[ $out != *"app (pnpm): unknown, as node_modules/.modules.yaml couldn't be read"* ]]; then
+  bad "03-repos.sh doesn't read a YAML inventory it can't parse as empty" "$out"
+else
+  ok "03-repos.sh doesn't read a YAML inventory it can't parse as empty"
+fi
 repo_fixture app pnpm-lock.yaml
 mkdir -p "$T/home/Workspace/app/node_modules"
 echo '{"ignoredBuilds": ["old@1.0.0"]}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
@@ -644,6 +691,29 @@ if [ "$rc" -ne 0 ] || [ -n "$(ssh_call_with tar)" ] || [ -n "$(ssh_call_with 'gi
   bad "push.sh on a laptop with no Claude config and no git identity sends nothing" "$out"
 else
   ok "push.sh on a laptop with no Claude config and no git identity sends nothing"
+fi
+
+push_fixture
+rm "$T/home/.claude.json"
+mkfifo "$T/home/.claude.json"
+(
+  exec 7>"$T/home/.claude.json"
+  mkdir -p "$T/home/.claude/skills/.trash/late"
+  echo "deleted late" >"$T/home/.claude/skills/.trash/late/SKILL.md"
+  echo '{}' >&7
+  exec 7>&-
+  rm -f "$T/home/.claude.json"
+  echo '{}' >"$T/home/.claude.json"
+) &
+writer=$!
+out=$(printf 'yes\n' | run timeout 30 bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+kill "$writer" 2>/dev/null || true
+wait "$writer" || true
+c=$(ssh_call_with tar)
+if [ -z "$c" ] || tar -tf "$T/ssh/$c.in" 2>/dev/null | grep -q '^skills/\.trash' || [[ $out != *"skills/.trash: points into Claude Code's deleted skills"* ]]; then
+  bad "push.sh leaves out a skills/.trash Claude Code creates while it runs" "$out"
+else
+  ok "push.sh leaves out a skills/.trash Claude Code creates while it runs"
 fi
 
 push_fixture

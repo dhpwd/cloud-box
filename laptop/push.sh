@@ -187,6 +187,12 @@ def collect():
             dropped.append((name, "a broken symlink"))
             return
         rp = real(lp)
+        # By path too, for a folder Claude Code creates after the listing
+        # above. The identity check catches another spelling of one that exists.
+        for n, why in NOT_COPIED.items():
+            if under(rp, real(os.path.join(CLAUDE, n))):
+                dropped.append((name, "points into " + why))
+                return
         why = forbidden(rp)
         if why:
             dropped.append((name, "points into " + why))

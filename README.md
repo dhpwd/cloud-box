@@ -17,7 +17,7 @@ A step on the owner's laptop is run by the owner. When I build a box for you, I 
 
 **The server.** A Netcup VPS 2000 G12.5 (8 vCores, 16GB RAM, 256GB SSD) with the image "Debian 13.8.0 BIOS amd64 (Minimal)", on a 1-month term, at about €31 a month including UK VAT (netcup.com, read 21/11/2026). The delivered server boots BIOS, and the image install page also offers a UEFI version. Netcup provisions only after an advance payment approved with 3-D Secure: Customer Control Panel → Invoices → the card icon next to the invoice → approve in the bank app. Only an email asks for it. Once paid, the server can arrive within about 20 minutes.
 
-**The SSH key.** Netcup's order form and image install page have no field for a key, so the server arrives with a root password only, in Netcup's delivery email. The owner sends the operator the server's IP address, that password and the ED25519 host key fingerprint from the same email. The operator adds their key once with `ssh-copy-id` before the base build (step 1) and deletes the message once the key is on. At step 2 the owner sets a new root password in Netcup's web console, which retires the emailed one.
+**The SSH key.** Netcup's order form and image install page have no field for a key, so the server arrives with a root password only, in Netcup's delivery email. The owner sends the operator the server's IP address, that password and the ED25519 host key fingerprint from the same email. The operator adds their key once with `ssh-copy-id` before the base build (step 1) and deletes the message once the key is on. At the end of the call, after the handover, the owner sets a new root password in Netcup's Server Control Panel, which retires the emailed one.
 
 **The owner needs:**
 
@@ -75,7 +75,7 @@ ssh-copy-id -i <operator key>.pub root@<server ip>
 At this first connection, check the ED25519 fingerprint SSH shows against the one in the delivery email before accepting it. Connect without `-o BatchMode=yes`, which fails on a new host key. Then check the key works on its own, and only then delete the message that held the password:
 
 ```bash
-ssh -S none -i <operator key> -o IdentitiesOnly=yes -o PreferredAuthentications=publickey root@<server ip> true
+ssh -F none -S none -i <operator key> -o IdentitiesOnly=yes -o PreferredAuthentications=publickey root@<server ip> true
 ```
 
 ```bash
@@ -102,7 +102,7 @@ The checkout and `box.env` stay owned by root and not writable by the box user: 
 The owner opens the URL it prints and signs in to their Tailscale account, then installs Tailscale on the laptop under the same account. Two proofs, now, while public SSH is still there as a way back:
 
 1. From the owner's laptop: `ssh <box user>@<box name>`, where the box name is the MagicDNS name the script printed. On a new tailnet Tailscale may print a link to approve in the browser first
-2. The owner signs in as root in Netcup's web console (Screen) with the emailed password and runs `passwd` to set their own, which retires the emailed one – see [Root on the box](#root-on-the-box)
+2. The owner signs in as root in Netcup's web console (Server Control Panel → Screen) with the password from the delivery email, then `exit`. The console may use a German keyboard layout (y and z swapped, symbols moved), so a refused password is most likely that. See [Root on the box](#root-on-the-box)
 
 ### 3. Claude and GitHub sign-ins (owner, box user)
 
@@ -129,7 +129,7 @@ It says it can't copy the code to the clipboard or open a browser, which is expe
 /opt/cloud-box/scripts/03-repos.sh
 ```
 
-It clones each repo in `REPOS` into `~/Workspace`, installs dependencies with the manager the lockfile names (bun, pnpm or npm, and `uv sync` where there is a `uv.lock`), installs each repo's pre-commit hooks, and lets a session's `git push` use the owner's GitHub sign-in. Where a repo's `package.json` names a bun or pnpm version in `packageManager`, it installs with that version, since a lockfile written by another version can fail a frozen install. Each manager keeps its own default for dependencies' install scripts, as on the owner's laptop. npm, and pnpm before 10, run them, and it lists what ran without review for information. pnpm 10 and later and bun skip them until approved: it lists those per repo under "Needs the owner", with the approve command for the repo's pinned manager, and that repo doesn't count as installed until the owner approves the ones they trust on the call. It never approves them all. A repo with no lockfile it recognises gets a review line: confirm nothing needs installing, or install it by hand. If a clone or an install fails it carries on through the list, then stops naming what failed. Run it again once that's fixed: an existing clone is pulled fast-forward only, never overwritten.
+It clones each repo in `REPOS` into `~/Workspace`, installs dependencies with the manager the lockfile names (bun, pnpm or npm, and `uv sync` where there is a `uv.lock`), installs each repo's pre-commit hooks, and lets a session's `git push` use the owner's GitHub sign-in. Where a repo's `package.json` names a bun or pnpm version in `packageManager`, it installs with that version, since a lockfile written by another version can fail a frozen install. Each manager keeps its own default for dependencies' install scripts, as on the owner's laptop. npm, and pnpm before 10, run them by default, and it lists the unreviewed ones for information. pnpm 10 and later and bun skip them until approved: it lists those per repo under "Needs the owner", with the approve command for the repo's pinned manager, and that repo doesn't count as installed until the owner approves the ones they trust on the call. It never approves them all. A repo with no lockfile it recognises gets a review line: confirm nothing needs installing, or install it by hand. If a clone or an install fails it carries on through the list, then stops naming what failed. Run it again once that's fixed: an existing clone is pulled fast-forward only, never overwritten.
 
 **A repo that needs an env file before its install:** an install hook can succeed with the wrong defaults when the file is missing, so copy it in between two runs:
 
@@ -222,32 +222,34 @@ if out=$(find /opt/cloud-box \( -type l -o ! -uid 0 -o -perm /022 \) -print -qui
 
 It refuses until the close has been confirmed with no revert pending, and while sshd would still allow a root login or a password, naming the file responsible. It also stops if it can't read a key file or the operator's key is still there after removal. Then it removes the operator's key from root and the box user, prints the fingerprints of the keys left (fingerprints only), and prints the box's final state: the Remote Control servers, the Tailscale name, the sshd settings, the laptop line for any later re-run of `push.sh` and every firewall rule for IPv4 and IPv6. It leaves a marker so `01-base.sh` never adds the operator's key again, and sets up nothing for later access. The operator then closes every session, and the owner repeats one short operation from the phone to show the box works as delivered.
 
+Then the owner sets root's new password, in Netcup's Server Control Panel, their server → Access → "Set Root Password", in the web form (a password manager works there). If the form needs the server powered off, power it off, set the password, then start it: every server comes back by itself. Until then the emailed password still opens the console.
+
 If the operator's root session was lost after the close, the owner runs it instead, as root over Tailscale SSH from their laptop: `ssh root@<box name>`.
 
 ## The owner's steps, in one list
 
 - Before the call: order the server and approve its advance payment with 3-D Secure, send the operator its IP address, and the root password and host key fingerprint from Netcup's delivery email, sign up for Tailscale and install it on the laptop, check the Claude plan (and the Remote Control toggle on a Team or Enterprise plan), install the Claude app on the phone
-- Step 2: sign in to Tailscale from the link, connect once from the laptop, then sign in as root in Netcup's web console (Screen) with the emailed password and set their own with `passwd`, which retires the emailed one
+- Step 2: sign in to Tailscale from the link, connect once from the laptop, then sign in as root in Netcup's web console (Screen) with the emailed password
 - Step 3: the Claude sign-in (screen share paused) and the GitHub device code
 - Step 4: approve the install scripts `03-repos.sh` lists under "Needs the owner", only the ones they trust
 - Step 5: paste the `push.sh` line the operator sends into Terminal, with the screen shared, and answer `yes` to what it will send
 - Step 6: each connector's sign-in, in their browser
 - Step 8: the four checks from the phone
 - Step 9: a fresh connection from the laptop when the close asks for it
-- Step 10: one short operation from the phone
+- Step 10: one short operation from the phone, then set root's new password in Netcup's Server Control Panel (Access → "Set Root Password"), which retires the emailed one
 - After the handover, nothing: when a security update needs a restart, the box restarts itself at 04:00 box time, in the time zone `01-base.sh` prints. The Remote Control servers come back on their own, and a session running at that moment ends
 
 ## Sign-ins the owner makes themselves
 
-Tailscale, Claude, GitHub and each connector. The operator never holds the owner's passwords, codes or tokens, other than the emailed root password until the owner replaces it at step 2, and the box user has no password at all.
+Tailscale, Claude, GitHub and each connector. The operator never holds the owner's passwords, codes or tokens, other than the emailed root password until the owner replaces it at the end of the call, and the box user has no password at all.
 
 ## Root on the box
 
 The owner signs in as root in the provider's web console at step 2 and again for a repair, so they need root's password. Nothing here sets it.
 
-The owner sets their own at step 2 in Netcup's web console (Screen in the Server Control Panel), recommended on the call: sign in as root with the emailed password, run `passwd` and type the new one twice.
+The owner sets their own at the end of the call, after the handover, in Netcup's Server Control Panel, their server → Access → "Set Root Password", in the web form (a password manager works there). If the form needs the server powered off, power it off, set the password, then start it: every server comes back by itself. Until then the emailed password still opens the console.
 
-From Netcup's help pages (read 25/11/2026: [accessing your server](https://www.netcup.com/en/helpcenter/documentation/server/accessing-server), [setting a new password](https://www.netcup.com/en/helpcenter/documentation/server/access), [media](https://www.netcup.com/en/helpcenter/documentation/server/media)): for a server delivered with its default image, the email titled "Ihr vServer bei netcup ist bereit gestellt." contains the root password, and the console is the "Screen" item in the Server Control Panel. The control panel can also set a new root password under Access ("Set Root Password"), but only with the server powered off, which stops any sessions running on it. After an image is installed from the control panel, it shows the new root password. Netcup's help pages say a key can go in when an image is installed, but neither the order form nor the image install page has a field for one, so the server arrives with the emailed root password only.
+From Netcup's help pages (read 25/11/2026: [accessing your server](https://www.netcup.com/en/helpcenter/documentation/server/accessing-server), [setting a new password](https://www.netcup.com/en/helpcenter/documentation/server/access), [media](https://www.netcup.com/en/helpcenter/documentation/server/media)): for a server delivered with its default image, the email titled "Ihr vServer bei netcup ist bereit gestellt." contains the root password, and the console is the "Screen" item in the Server Control Panel. The help pages say Access's "Set Root Password" needs the server powered off, which hasn't been confirmed. After an image is installed from the control panel, it shows the new root password. Netcup's help pages say a key can go in when an image is installed, but neither the order form nor the image install page has a field for one, so the server arrives with the emailed root password only.
 
 ## Memory
 
