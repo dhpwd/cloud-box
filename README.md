@@ -11,23 +11,24 @@ The owner never needs a terminal once the box is built. The why behind the setup
 - **The operator** builds the box. That's me when I set one up for you, or you when you build your own
 - **The owner** holds the accounts: the server, Tailscale, Claude, GitHub, the laptop and the phone
 
-A step on the owner's laptop is run by the owner. When I build a box for you, I send each command that runs there as a message for you to paste into Terminal, with your screen shared. You type your own passwords and sign-in codes and never send them to me. The one exception is Netcup's emailed root password, which I use once, before the base build. Steps that need no secret of yours, such as the GitHub sign-in, run in my own session on the box, and you enter the code it shows in your browser.
+A step on the owner's laptop is run by the owner. When I build a box for you, I send each command that runs there as a message for you to paste into Terminal, with your screen shared. You type your own passwords and sign-in codes and never send them to me. The one exception is Netcup's emailed root password, which you send me and I use once, before the base build, only if my key isn't already on the server. Steps that need no secret of yours, such as the GitHub sign-in, run in my own session on the box, and you enter the code it shows in your browser.
 
 ## Before you start
 
 **The server.** A Netcup VPS 2000 G12.5 (8 vCores, 16GB RAM, 256GB SSD) with the image "Debian 13.8.0 BIOS amd64 (Minimal)", on a 1-month term, at about €31 a month including UK VAT (netcup.com, read 21/11/2026). The delivered server boots BIOS, and the image install page also offers a UEFI version. Netcup provisions only after an advance payment approved with 3-D Secure: Customer Control Panel → Invoices → the card icon next to the invoice → approve in the bank app. Only an email asks for it. Once paid, the server can arrive within about 20 minutes.
 
-**The SSH key.** Netcup's order form and image install page have no field for a key, so the server arrives with a root password only, in Netcup's delivery email. The owner sends the operator the server's IP address, that password and the ED25519 host key fingerprint from the same email. The operator adds their key once with `ssh-copy-id` before the base build (step 1) and deletes the message once the key is on. At the end of the call, after the handover, the owner sets a new root password in Netcup's Server Control Panel, which retires the emailed one.
+**The SSH key.** The operator gives the owner their public key before the order. The owner pastes it if Netcup asks for one at any point, and tells the operator whether and where it asked. Neither the order form nor the image install page showed a key field when checked, but a server has arrived with the key already on it, cause unknown, so step 1 covers both cases. The owner sends the operator the server's IP address, and the root password and ED25519 host key fingerprint from Netcup's delivery email. If the key isn't already on the server, the operator adds it once with `ssh-copy-id` and that password before the base build (step 1). In both cases the operator deletes the message once the key alone gets in. At the end of the call, after the handover, the owner sets a new root password in Netcup's Server Control Panel, which retires the emailed one.
 
 **The owner needs:**
 
+- The operator's public SSH key, before ordering the server
 - A paid Claude plan. On a Team or Enterprise plan, an Owner of the Claude organisation turns on the Remote Control toggle at [claude.ai/admin-settings/claude-code](https://claude.ai/admin-settings/claude-code) first – it is off by default
 - Their work in GitHub
 - A Tailscale account, and the Tailscale app on the laptop
 - The Claude app on their phone
 - A Mac or Linux laptop. `laptop/push.sh` doesn't run on Windows
 
-**The operator needs:** the server's IP address, and the root password and ED25519 host key fingerprint from Netcup's delivery email, the repo list, the names of the connectors to bring across (`laptop/push.sh` lists them by name when it runs without `--connectors`, and `claude mcp list` would show their keys on a shared screen), and any env files or folders with no git remote, with where each one goes on the box.
+**The operator needs:** the server's IP address, and the root password and ED25519 host key fingerprint from Netcup's delivery email, whether and where Netcup asked for an SSH key, the repo list, the names of the connectors to bring across (`laptop/push.sh` lists them by name when it runs without `--connectors`, and `claude mcp list` would show their keys on a shared screen), and any env files or folders with no git remote, with where each one goes on the box.
 
 ## The inputs
 
@@ -51,7 +52,7 @@ This is the order when I build a box for someone else. "Root" and "box user" are
 
 | Step | Who and where                           | What                                                                                                                                                                           |
 | ---- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1    | Operator, root                          | Add the operator's key with `ssh-copy-id`, then clone this repo to `/opt/cloud-box`, write `box.env`, run `01-base.sh`. Public SSH is key-only from here, before anything of the owner's reaches the box                       |
+| 1    | Operator, root                          | Add the operator's key with `ssh-copy-id`, unless it is already there, then clone this repo to `/opt/cloud-box`, write `box.env`, run `01-base.sh`. Public SSH is key-only from here, before anything of the owner's reaches the box                       |
 | 2    | Operator, root, then owner              | `02-tailscale-lockdown.sh up`. The owner signs in to Tailscale and proves two routes in: their laptop to the box user over the tailnet, and root in the provider's web console |
 | 3    | Owner, box user                         | Claude sign-in and GitHub sign-in                                                                                                                                              |
 | 4    | Operator, box user                      | `03-repos.sh` clones the repos and installs their dependencies                                                                                                                 |
@@ -66,13 +67,13 @@ This is the order when I build a box for someone else. "Root" and "box user" are
 
 ### 1. Base build (operator, root)
 
-On the operator's laptop, with the root password from Netcup's delivery email:
+On the operator's laptop, with the root password from Netcup's delivery email to hand. The same command covers a server that already has the key and one that doesn't:
 
 ```bash
 ssh-copy-id -i <operator key>.pub root@<server ip>
 ```
 
-At this first connection, check the ED25519 fingerprint SSH shows against the one in the delivery email before accepting it. Connect without `-o BatchMode=yes`, which fails on a new host key. Then check the key works on its own, and only then delete the message that held the password:
+At this first connection, check the ED25519 fingerprint SSH shows against the one in the delivery email before accepting it. Connect without `-o BatchMode=yes`, which fails on a new host key. If it then asks for a password, use the emailed one. If it says "All keys were skipped", the key is already there and the password isn't needed here. In both cases, check the key works on its own, and only then delete the message that held the password:
 
 ```bash
 ssh -F none -S none -i <operator key> -o IdentitiesOnly=yes -o PreferredAuthentications=publickey root@<server ip> true
@@ -228,7 +229,7 @@ If the operator's root session was lost after the close, the owner runs it inste
 
 ## The owner's steps, in one list
 
-- Before the call: order the server and approve its advance payment with 3-D Secure, send the operator its IP address, and the root password and host key fingerprint from Netcup's delivery email, sign up for Tailscale and install it on the laptop, check the Claude plan (and the Remote Control toggle on a Team or Enterprise plan), install the Claude app on the phone
+- Before the call: with the operator's public SSH key to hand, order the server, pasting the key if Netcup asks for one at any point, and approve its advance payment with 3-D Secure. Send the operator its IP address, the root password and host key fingerprint from Netcup's delivery email, and whether and where Netcup asked for a key. The operator uses the password once, only if the key isn't already on the server. Sign up for Tailscale and install it on the laptop, check the Claude plan (and the Remote Control toggle on a Team or Enterprise plan), install the Claude app on the phone
 - Step 2: sign in to Tailscale from the link, connect once from the laptop, then sign in as root in Netcup's web console (Screen) with the emailed password
 - Step 3: the Claude sign-in (screen share paused) and the GitHub device code
 - Step 4: approve the install scripts `03-repos.sh` lists under "Needs the owner", only the ones they trust
@@ -241,7 +242,7 @@ If the operator's root session was lost after the close, the owner runs it inste
 
 ## Sign-ins the owner makes themselves
 
-Tailscale, Claude, GitHub and each connector. The operator never holds the owner's passwords, codes or tokens, other than the emailed root password until the owner replaces it at the end of the call, and the box user has no password at all.
+Tailscale, Claude, GitHub and each connector. The operator never holds the owner's passwords, codes or tokens, other than the emailed root password until the owner replaces it at the end of the call. The operator uses it once, only if their key isn't already on the server. The box user has no password at all.
 
 ## Root on the box
 
@@ -249,7 +250,7 @@ The owner signs in as root in the provider's web console at step 2 and again for
 
 The owner sets their own at the end of the call, after the handover, in Netcup's Server Control Panel, their server → Access → "Set Root Password", in the web form (a password manager works there). If the form needs the server powered off, power it off, set the password, then start it: every server comes back by itself. Until then the emailed password still opens the console.
 
-From Netcup's help pages (read 25/11/2026: [accessing your server](https://www.netcup.com/en/helpcenter/documentation/server/accessing-server), [setting a new password](https://www.netcup.com/en/helpcenter/documentation/server/access), [media](https://www.netcup.com/en/helpcenter/documentation/server/media)): for a server delivered with its default image, the email titled "Ihr vServer bei netcup ist bereit gestellt." contains the root password, and the console is the "Screen" item in the Server Control Panel. The help pages say Access's "Set Root Password" needs the server powered off, which hasn't been confirmed. After an image is installed from the control panel, it shows the new root password. Netcup's help pages say a key can go in when an image is installed, but neither the order form nor the image install page has a field for one, so the server arrives with the emailed root password only.
+From Netcup's help pages (read 25/11/2026: [accessing your server](https://www.netcup.com/en/helpcenter/documentation/server/accessing-server), [setting a new password](https://www.netcup.com/en/helpcenter/documentation/server/access), [media](https://www.netcup.com/en/helpcenter/documentation/server/media)): for a server delivered with its default image, the email titled "Ihr vServer bei netcup ist bereit gestellt." contains the root password, and the console is the "Screen" item in the Server Control Panel. The help pages say Access's "Set Root Password" needs the server powered off, which hasn't been confirmed. After an image is installed from the control panel, it shows the new root password. Netcup's help pages say a key can go in when an image is installed. Neither the order form nor the image install page showed a field for one when checked, but a server has arrived with the operator's key already on it, cause unknown, so step 1 covers both cases.
 
 ## Memory
 
