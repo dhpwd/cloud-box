@@ -1,75 +1,202 @@
 #!/usr/bin/env bash
-# Step 3 – clone the working set and install the agent config. Runs as dan on the box.
-# Needs: `gh auth login` first – cloning goes through gh, so its HTTPS token is
-# enough and no SSH key needs to reach the box.
+# Step 4 – clone the repos in REPOS into ~/Workspace and install their
+# dependencies. Runs as the box user, after the owner's GitHub sign-in.
+#
+#   ./03-repos.sh               # clone what is missing, pull the rest, install
+#   ./03-repos.sh --clone-only  # clone and stop before any install
+#
+# --clone-only is for a repo that needs an env file before its install: an
+# install hook can succeed with wrong defaults when the file is missing, so the
+# file is copied in between the two runs, not after a failure.
 set -euo pipefail
+# shellcheck source=scripts/lib.sh
+. "$(dirname "$0")/lib.sh"
+read_inputs
+require_box_user
 
-GH_USER="${GH_USER:-dhpwd}"
-command -v gh >/dev/null || { echo "gh not installed – run 01-base.sh first" >&2; exit 1; }
-gh auth status >/dev/null 2>&1 || { echo "run 'gh auth login' first" >&2; exit 1; }
+CLONE_ONLY=
+case "${1:-}" in
+  "") ;;
+  --clone-only) CLONE_ONLY=1 ;;
+  *) die "usage: ${0##*/} [--clone-only]" ;;
+esac
+
+command -v gh >/dev/null || die "gh is not installed – run 01-base.sh first"
+if ! gh auth status >/dev/null 2>&1; then
+  die "GitHub is not signed in. Owner's step: run
+     gh auth login --hostname github.com --git-protocol https --web
+   then enter the code it prints at https://github.com/login/device. Then run this again."
+fi
+# Lets a session's git push over HTTPS use the owner's GitHub sign-in.
+gh auth setup-git
+
 WORKSPACE="$HOME/Workspace"
 mkdir -p "$WORKSPACE"
 
-# Every repo agents read across, as <local dir>=<github owner/repo>. The local
-# directory need not match the repo name – two of mine differ, which is why
-# cloning by directory name found nothing the first time. Keep this list in
-# step with ~/Workspace on the laptop. Mine has thirteen entries; these two are
-# placeholders.
-REPOS=(
-  "cloud-box=dhpwd/cloud-box"
-  "danhopwood.com=dhpwd/danhopwood.com"
-)
-
-# Anything on the laptop with no git remote is outside the git-backed rule the
-# laptop is meant to follow. Copy it across deliberately or leave it behind.
-
 # .git/hooks never travels with a clone, so pre-commit's hook has to be installed
-# per repo on this machine. The template directory covers anything cloned later,
-# including repos added to ~/Workspace without touching this script.
+# per repo on this machine. The template directory covers anything cloned later.
 command -v pre-commit >/dev/null || uv tool install pre-commit
 git config --global init.templateDir "$HOME/.git-template"
 pre-commit init-templatedir "$HOME/.git-template" >/dev/null
 
-for entry in "${REPOS[@]}"; do
-  dir="${entry%%=*}"
-  slug="${entry#*=}"
-  if [ -d "$WORKSPACE/$dir/.git" ]; then
+failed=()
+review=()
+blocked=()
+ran=()
+
+# One repo's frozen install, with the manager its lockfile names. A lockfile
+# written by another version of bun or pnpm can fail a frozen install, so the
+# version the repo's packageManager field pins is the one run. Each manager keeps
+# its own default for dependencies' install scripts, as on the owner's laptop:
+# npm, and pnpm before 10, run them, which is reported for information. pnpm 10
+# and later and bun skip them, and those are listed for the owner to approve with
+# the repo's pinned manager, never approved here.
+install_node() {
+  local dir=$1 path=$2 pm=$3 pinned list mods inv stamp log rc=0 skipped='' info='' approve='' ignored_err=''
+  local run=("$pm") args=(install --frozen-lockfile)
+  [ "$pm" != npm ] || args=(ci)
+  pinned=$(jq -r '.packageManager // empty' "$path/package.json" 2>/dev/null || true)
+  pinned=${pinned%%+*}
+  case $pinned in "$pm"@[0-9]*) [ "$pm" = npm ] || run=(npx --yes "$pinned") ;; *) pinned= ;; esac
+  stamp=$(mktemp)
+  log=$(mktemp)
+  (cd "$path" && "${run[@]}" "${args[@]}") 2>&1 | tee "$log" || rc=$?
+  # pnpm 12 exits non-zero when it skipped build scripts, and on a re-run it
+  # does so without rewriting its inventory.
+  [ "$pm" != pnpm ] || [ "$rc" -eq 0 ] || ! grep -q ERR_PNPM_IGNORED_BUILDS "$log" || ignored_err=1
+  case $pm in
+    npm)
+      if [ "$rc" -eq 0 ]; then
+        list=$(cd "$path" && npm install-scripts ls --json 2>/dev/null) &&
+          info=$(jq -er '[.allowScripts[]?.changes[]? | select(.change == "pending") | .key] | join(", ")' <<<"$list") ||
+          info="couldn't be listed, as npm install-scripts ls failed"
+      fi ;;
+    pnpm)
+      if [[ $pinned =~ ^pnpm@[0-9]\. ]]; then
+        info="${pinned#pnpm@} runs dependencies' install scripts by default"
+      else
+        # pnpm records what it skipped in .modules.yaml, in the modules folder
+        # its own configuration names: JSON from pnpm 11, YAML before. A
+        # successful install that changed nothing leaves the last one in
+        # place, but after a failure only one this install wrote says why.
+        mods=$( (cd "$path" && "${run[@]}" config get modules-dir) 2>/dev/null || true)
+        [ -n "$mods" ] && [ "$mods" != undefined ] || mods=node_modules
+        inv="$path/$mods/.modules.yaml"
+        approve="${run[*]} approve-builds, then ${run[*]} install --frozen-lockfile"
+        if [ ! -f "$inv" ] || { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ] && [ ! "$inv" -nt "$stamp" ]; }; then
+          { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ]; } || skipped="unknown, as there is no $mods/.modules.yaml: run ${run[*]} ignored-builds in the repo"
+        elif ! skipped=$(jq -r '(.ignoredBuilds // []) | join(", ")' "$inv" 2>/dev/null); then
+          # 4: only a block list, an empty flow list or no key is read as YAML.
+          if ! grep -q '^layoutVersion:' "$inv" || grep -Eq '^ignoredBuilds:[[:space:]]*[^[:space:][]' "$inv" ||
+            { grep -Eq '^ignoredBuilds:[[:space:]]*\[' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; }; then
+            skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
+          else
+            skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g')
+          fi
+        fi
+      fi ;;
+    bun)
+      approve="${run[*]} pm trust <pkg>"
+      if [ "$rc" -ne 0 ]; then
+        :
+      elif jq -e 'has("workspaces")' "$path/package.json" >/dev/null 2>&1; then
+        skipped="unknown, as bun lists no skipped install scripts for workspaces' dependencies: check by hand that each workspace's dependencies with an install script (native modules, engines) built"
+      elif list=$(cd "$path" && "${run[@]}" pm untrusted 2>/dev/null); then
+        skipped=$(sed -n 's#^\./node_modules/\(.*\) @\(.*\)$#\1@\2#p' <<<"$list" | paste -sd, - | sed 's/,/, /g')
+      else
+        skipped="unknown, as ${run[*]} pm untrusted failed: run it in the repo"
+      fi ;;
+  esac
+  if [ -n "$ignored_err" ]; then
+    rc=0
+    [ -n "$skipped" ] || skipped="unknown, as pnpm reported skipped build scripts its inventory doesn't list: run ${run[*]} ignored-builds in the repo"
+  fi
+  rm -f "$stamp" "$log"
+  [ -z "$info" ] || ran+=("$dir ($pm): $info")
+  [ -z "$skipped" ] || blocked+=("$dir ($pm): $skipped. Approve the ones the owner trusts with: $approve")
+  if [ "$rc" -ne 0 ] && [ "$pm" != npm ] && [ -n "$pinned" ]; then
+    failed+=("$dir: ${run[*]} ${args[*]} failed. If the lockfile was written by another $pm version than the $pinned its package.json pins, correct the pin, or ask a session in $dir to install its dependencies")
+  elif [ "$rc" -ne 0 ] && [ "$pm" != npm ]; then
+    failed+=("$dir: ${run[*]} ${args[*]} failed. If the lockfile was written by another $pm version, add \"packageManager\": \"$pm@<that version>\" to its package.json, or ask a session in $dir to install its dependencies")
+  elif [ "$rc" -ne 0 ]; then
+    failed+=("$dir: ${run[*]} ${args[*]} failed")
+  fi
+}
+
+for i in "${!REPO_DIRS[@]}"; do
+  dir=${REPO_DIRS[$i]}
+  slug=${REPO_SLUGS[$i]}
+  path="$WORKSPACE/$dir"
+  if [ -d "$path/.git" ]; then
     echo "==> $dir exists, pulling"
-    git -C "$WORKSPACE/$dir" pull --ff-only || echo "    (skipped – not fast-forwardable)"
+    if ! git -C "$path" pull --ff-only; then
+      failed+=("$dir: git pull --ff-only failed (git's message is above). The clone is left as it is")
+      continue
+    fi
   else
     echo "==> cloning $slug into $dir"
-    gh repo clone "$slug" "$WORKSPACE/$dir" || echo "    !! failed: $slug"
-  fi
-  # Installs whatever hooks the repo's own config lists. Without this only the
-  # repo this script happened to `cd` into last got a hook at all, and the rest
-  # committed unformatted on this box for days. Matches the laptop.
-  [ -f "$WORKSPACE/$dir/.pre-commit-config.yaml" ] &&
-    (cd "$WORKSPACE/$dir" && pre-commit install >/dev/null)
-  # Dependencies, with the manager the lockfile names – npm, pnpm or bun –
-  # so the lockfile is never
-  # rewritten and `sweep` stays clean. Frozen installs fail rather than
-  # resolve afresh when package.json and the lockfile disagree. Runs on
-  # every pass, so re-running this script after a pull picks up a changed
-  # lockfile. Without this, an agent that hits a missing module installs
-  # with whatever manager it reaches for, which can mean npm against a bun
-  # lockfile.
-  (cd "$WORKSPACE/$dir" && {
-    if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile
-    elif [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile
-    elif [ -f package-lock.json ]; then npm ci
+    if ! gh repo clone "$slug" "$path"; then
+      failed+=("$dir: clone of $slug failed")
+      continue
     fi
-  }) || echo "    !! dependency install failed: $dir"
+  fi
+  [ -z "$CLONE_ONLY" ] || continue
+
+  if [ -f "$path/.pre-commit-config.yaml" ]; then
+    (cd "$path" && pre-commit install >/dev/null) || failed+=("$dir: pre-commit install failed")
+  fi
+
+  # Frozen installs, so the lockfile is never rewritten and a package.json that
+  # disagrees with it fails here.
+  node_pm=
+  if [ -f "$path/bun.lock" ] || [ -f "$path/bun.lockb" ]; then node_pm=bun
+  elif [ -f "$path/pnpm-lock.yaml" ]; then node_pm=pnpm
+  elif [ -f "$path/package-lock.json" ]; then node_pm=npm
+  fi
+  [ -z "$node_pm" ] || install_node "$dir" "$path" "$node_pm"
+  if [ -f "$path/uv.lock" ]; then
+    (cd "$path" && uv sync --frozen) || failed+=("$dir: uv sync --frozen failed")
+  fi
+  [ -n "$node_pm" ] || [ -f "$path/uv.lock" ] || review+=("$dir")
 done
 
-echo "==> Installing agent config"
-# My dotfiles repo has an install.sh that reproduces ~/.claude and friends and
-# wires shell/gitconfig, shell/gitignore and shell/starship.toml from this repo
-# into the global git config and ~/.config. Point DOTFILES at yours.
-DOTFILES="${DOTFILES:-$WORKSPACE/cli-agents}"
-if [ -x "$DOTFILES/install.sh" ]; then
-  (cd "$DOTFILES" && ./install.sh)
-else
-  echo "    !! no install.sh at $DOTFILES – install your agent config by hand"
+if [ ${#review[@]} -gt 0 ]; then
+  echo
+  echo "==> Review: no lockfile this script recognises (bun, pnpm, npm, uv). Confirm"
+  echo "    nothing needs installing, or install it by hand:"
+  printf '    %s\n' "${review[@]}"
 fi
 
-echo "==> Done. Next: 04-mcp.sh"
+if [ ${#ran[@]} -gt 0 ]; then
+  echo
+  echo "==> For information: dependencies' install scripts no one has reviewed. npm,"
+  echo "    and pnpm before 10, run them by default unless a .npmrc or the environment"
+  echo "    sets ignore-scripts, as on the owner's laptop:"
+  printf '    %s\n' "${ran[@]}"
+fi
+
+if [ ${#blocked[@]} -gt 0 ]; then
+  echo
+  echo "==> Needs the owner: these repos' package managers skipped dependencies'"
+  echo "    install scripts, so the repos may not work until the owner approves the"
+  echo "    ones they trust, in the repo:"
+  printf '    %s\n' "${blocked[@]}"
+fi
+
+if [ ${#failed[@]} -gt 0 ]; then
+  echo
+  echo "!! Not finished. Fix these, then run this script again:" >&2
+  printf '!!   %s\n' "${failed[@]}" >&2
+  exit 1
+fi
+if [ ${#blocked[@]} -gt 0 ]; then
+  echo
+  echo "!! Not finished: the install scripts above wait for the owner's approval." >&2
+  exit 1
+fi
+
+if [ -n "$CLONE_ONLY" ]; then
+  echo "==> Cloned. Copy any env file a repo needs before its install, then run ${0##*/} without --clone-only"
+else
+  echo "==> Done. Next: laptop/push.sh from the owner's laptop (see the README)"
+fi
