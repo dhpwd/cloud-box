@@ -70,7 +70,7 @@ This is the order when I build a box for someone else. "Root" and "box user" are
 On the operator's laptop, with the root password from Netcup's delivery email to hand. The same command covers a server that already has the key and one that doesn't:
 
 ```bash
-ssh-copy-id -i <operator key>.pub root@<server ip>
+ssh-copy-id -i <operator key>.pub -o PreferredAuthentications=password root@<server ip>
 ```
 
 At this first connection, check the ED25519 fingerprint SSH shows against the one in the delivery email before accepting it. Connect without `-o BatchMode=yes`, which fails on a new host key. If it then asks for a password, use the emailed one. If it says "All keys were skipped", the key is already there and the password isn't needed here. In both cases, check the key works on its own, and only then delete the message that held the password:
@@ -78,6 +78,8 @@ At this first connection, check the ED25519 fingerprint SSH shows against the on
 ```bash
 ssh -F none -S none -i <operator key> -o IdentitiesOnly=yes -o PreferredAuthentications=publickey root@<server ip> true
 ```
+
+If that check fails, run the same `ssh-copy-id` again with `-f`, which skips its test login, and the emailed password, then repeat the check.
 
 ```bash
 ssh -i <operator key> root@<server ip>
