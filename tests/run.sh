@@ -40,10 +40,13 @@ stub() {
   chmod +x "$STUBS/$1"
 }
 
-for c in apt apt-get bun pnpm pre-commit scp logger; do stub "$c"; done
+for c in apt apt-get pre-commit scp logger hostnamectl; do stub "$c"; done
 stub journalctl 'printf "%s\n" "${STUB_JOURNAL:-}"'
 # An install of obsidian-headless leaves the ob stub reporting its version.
-stub npm 'case "$1 $2" in "install -g") mkdir -p "$STUB_DIR/ob"; echo "${3#obsidian-headless@}" >"$STUB_DIR/ob/version" ;; esac'
+stub npm 'case "$1 $2" in
+  "install -g") mkdir -p "$STUB_DIR/ob"; echo "${3#obsidian-headless@}" >"$STUB_DIR/ob/version" ;;
+  "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;;
+esac'
 # Obsidian's headless client. Remote vaults come from $STUB_DIR/ob-remote.json,
 # and each link sync-setup makes is a file in $STUB_DIR/ob/links named by the
 # vault ID, holding the folder. sync-setup reads an encryption password from
@@ -74,6 +77,39 @@ case $1 in
     printf "{\"encryptionKey\": \"key-of-%s\"}\n" "$pw" >"$HOME/.config/obsidian-headless/sync/$id/config.json"
     printf "%s" "$path" >"$st/links/$id" ;;
 esac'
+stub pnpm 'm=$(sed -n "s/^modules-dir=//p" .npmrc 2>/dev/null)
+if [ "$1 $2 $3" = "config get modules-dir" ]; then echo "${m:-undefined}"; exit 0; fi
+[ "$1" = install ] || exit 0
+[ -z "${STUB_PNPM_FAIL:-}" ] || exit 1
+[ -z "${STUB_PNPM_NOOP:-}" ] || { echo "Already up to date"; exit 0; }
+[ -z "${STUB_PNPM_IGNORED_AGAIN:-}" ] || { echo "Error: ERR_PNPM_IGNORED_BUILDS"; exit 1; }
+m=${m:-node_modules}
+mkdir -p "$m"
+if [ -n "${STUB_PNPM_YAML:-}" ]; then
+  printf "layoutVersion: 5\nignoredBuilds:\n  - %s\nincluded:\n  dependencies: true\n" "$STUB_PNPM_YAML" >"$m/.modules.yaml"
+  exit 0
+fi
+if [ -n "${STUB_PNPM_YAML_FLOW:-}" ]; then
+  printf "layoutVersion: 5\nignoredBuilds: [%s]\n" "$STUB_PNPM_YAML_FLOW" >"$m/.modules.yaml"
+  exit 0
+fi
+if [ -n "${STUB_PNPM_IGNORED:-}" ]; then
+  jq -n --arg s "$STUB_PNPM_IGNORED" "{ignoredBuilds: (\$s | split(\" \"))}" >"$m/.modules.yaml"
+  if [ -n "${STUB_PNPM_HOOKFAIL:-}" ]; then echo " ELIFECYCLE  Command failed: postinstall"; exit 1; fi
+  echo "Error: ERR_PNPM_IGNORED_BUILDS"
+  echo "  ╰─▶ Ignored build scripts: $STUB_PNPM_IGNORED"
+  exit 1
+fi
+echo "{}" >"$m/.modules.yaml"'
+stub bun 'case "$1 $2" in
+  "pm untrusted") printf "%s\n" "${STUB_BUN_UNTRUSTED:-}" ;;
+  "install --frozen-lockfile") exit "${STUB_BUN_INSTALL:-0}" ;;
+esac'
+stub npx 'case "$*" in
+  *pnpm@*" install "* | *pnpm@*" config get "*) shift 2; exec pnpm "$@" ;;
+  *bun@*" pm untrusted"*) printf "%s\n" "${STUB_BUN_UNTRUSTED:-}"; exit 0 ;;
+esac
+exit "${STUB_NPX_INSTALL:-0}"'
 printf '#!/bin/bash\n[ "$*" != "-w 60 8" ] || touch "$STUB_DIR/keys-lock-tried"\nexec /usr/bin/flock "$@"\n' >"$STUBS/flock"
 chmod +x "$STUBS/flock"
 stub ufw 'case "$1 $2" in "--force reset")
@@ -134,7 +170,8 @@ stub gh 'case "$1 $2" in
 esac'
 # Records each call: its arguments in <n>.args and its standard input in <n>.in.
 stub ssh 'd="$STUB_DIR/ssh"; mkdir -p "$d"; n=$(ls "$d" | wc -l); printf "%s\n" "$*" >"$d/$n.args"; cat >"$d/$n.in"
-case $* in *"${STUB_SSH_FAIL:-no call matches this}"*) exit 1 ;; esac'
+case $* in *"${STUB_SSH_FAIL:-no call matches this}"*) exit 1 ;; esac
+case $* in *IFS*read*) printf "%s\n" "${STUB_BOX_PRESENT:-}" | grep -Fx -f "$d/$n.in" || true ;; esac'
 # Keeps registrations as files, one per server, and lists them the way the real
 # `claude mcp list` does: with each server's URL or full command line.
 stub claude 'reg="$STUB_DIR/claude-registry"; mkdir -p "$reg"
@@ -229,6 +266,41 @@ expect_refusal "a repeated local directory is refused" "the local directory 'app
 expect_refusal "an absolute local directory is refused" "is an absolute path" REPOS="/srv/app=org/app" bash "$REPO/scripts/03-repos.sh"
 expect_refusal "a local directory with '/' is refused" "contains '/'" REPOS="a/b=org/app" bash "$REPO/scripts/03-repos.sh"
 expect_refusal "a local directory with '..' is refused" "contains '..'" REPOS="..=org/app" bash "$REPO/scripts/03-repos.sh"
+expect_refusal "a BOX_HOSTNAME that isn't a hostname is refused" "BOX_HOSTNAME=Box_1: use lower-case letters" \
+  BOX_HOSTNAME=Box_1 bash "$REPO/scripts/03-repos.sh"
+
+# The hostname and automatic reboots, which 01-base.sh sets through lib.sh.
+fresh_home
+printf '127.0.0.1\tlocalhost\n127.0.1.1\tv2202511123456789.example.net v2202511123456789\n::1\tlocalhost\n' >"$T/hosts"
+: >"$LOG"
+run HOSTS_FILE="$T/hosts" bash -c '. "$1" && read_inputs && set_box_hostname && set_box_hostname' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if [ "$(grep -c '^127\.0\.1\.1' "$T/hosts")" != 1 ] || ! grep -qx $'127.0.1.1\tcloud-box' "$T/hosts" ||
+  ! grep -qx $'127.0.0.1\tlocalhost' "$T/hosts" || ! grep -q '^hostnamectl set-hostname cloud-box$' "$LOG"; then
+  bad "base sets the hostname to cloud-box and maps it in /etc/hosts once" "$(cat "$T/hosts" "$LOG")"
+else
+  ok "base sets the hostname to cloud-box and maps it in /etc/hosts once"
+fi
+run HOSTS_FILE="$T/hosts" BOX_HOSTNAME=box-1 bash -c '. "$1" && read_inputs && set_box_hostname' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if ! grep -qx $'127.0.1.1\tbox-1' "$T/hosts" || grep -q 'cloud-box' "$T/hosts"; then
+  bad "base sets the hostname BOX_HOSTNAME names" "$(cat "$T/hosts")"
+else
+  ok "base sets the hostname BOX_HOSTNAME names"
+fi
+mkdir -p "$T/apt"
+run APT_CONF_D="$T/apt" bash -c '. "$1" && read_inputs && write_auto_reboot && write_auto_reboot' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if [ "$(cat "$T/apt/52cloud-box-reboot" 2>/dev/null)" != $'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";' ]; then
+  bad "base turns on automatic reboots at 04:00 for security updates" "$(cat "$T/apt/52cloud-box-reboot" 2>&1)"
+else
+  ok "base turns on automatic reboots at 04:00 for security updates"
+fi
+rm -rf "$T/apt" "$T/hosts"
+# 01-base.sh runs only on a real host, so its calls are checked as text.
+if ! grep -qx 'set_box_hostname' "$REPO/scripts/01-base.sh" || ! grep -qx 'write_auto_reboot' "$REPO/scripts/01-base.sh"; then
+  bad "01-base.sh sets the hostname and turns on automatic reboots" "$(grep -n 'set_box_hostname\|write_auto_reboot' "$REPO/scripts/01-base.sh")"
+else
+  ok "01-base.sh sets the hostname and turns on automatic reboots"
+fi
+
 expect_refusal "an RC_REPOS entry missing from REPOS and VAULTS is refused" "'web' is not a local directory in REPOS or VAULTS" \
   RC_REPOS="app web" bash "$REPO/scripts/05-remote-control.sh"
 
@@ -293,6 +365,13 @@ if [ "$out" = agent ]; then
   ok "an environment variable wins over box.env"
 else
   bad "an environment variable wins over box.env" "$out"
+fi
+printf 'VAULTS="notes=My Notes"\nBOX_HOSTNAME=box-1\n' >"$T/box.env"
+out=$(run BOX_ENV_FILE="$T/box.env" bash -c '. "$1" && read_inputs && echo "${VAULT_DIRS[*]}|${VAULT_REMOTES[*]}|$BOX_HOSTNAME"' _ "$REPO/scripts/lib.sh" 2>&1 || true)
+if [ "$out" = "notes|My Notes|box-1" ]; then
+  ok "VAULTS and BOX_HOSTNAME are read from box.env"
+else
+  bad "VAULTS and BOX_HOSTNAME are read from box.env" "$out"
 fi
 printf 'RC_CAPACITY=3\n' >"$T/box.env"
 out=$(run BOX_ENV_FILE="$T/box.env" RC_CAPACITY= bash -c '. "$1" && read_inputs && echo "[$RC_CAPACITY]"' _ "$REPO/scripts/lib.sh" 2>&1 || true)
@@ -407,6 +486,23 @@ elif grep -qE '^(gh|git|uv|pre-commit) ' "$LOG" || [ -e "$T/home/Workspace" ] ||
   bad "03-repos.sh with only vaults says so and calls no gh, before writing anything" "$out"$'\n'"$(cat "$LOG")"
 else
   ok "03-repos.sh with only vaults says so and calls no gh, before writing anything"
+fi
+
+# Repos and vaults together: the pinned install, the stop on skipped install
+# scripts, and the vault step named only once the repos are done.
+fresh_home
+mkdir -p "$T/home/Workspace/app/.git"
+touch "$T/home/Workspace/app/pnpm-lock.yaml"
+echo '{"packageManager": "pnpm@12.2.0"}' >"$T/home/Workspace/app/package.json"
+out=$(run REPOS="app=org/app" VAULTS="notes=Notes" STUB_PNPM_IGNORED=esbuild@0.25.0 bash "$REPO/scripts/03-repos.sh" 2>&1) && rc=0 || rc=$?
+rm -rf "$T/home/Workspace/app/node_modules"
+out2=$(run REPOS="app=org/app" VAULTS="notes=Notes" bash "$REPO/scripts/03-repos.sh" 2>&1) && rc2=0 || rc2=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* || $out == *"optional/obsidian-sync.sh"* ]]; then
+  bad "03-repos.sh with repos and vaults stops on skipped install scripts" "$out"
+elif [ "$rc2" -ne 0 ] || [[ $out2 != *"==> Done. Next: optional/obsidian-sync.sh"* ]] || [ "$(grep -c '^npx --yes pnpm@12.2.0 install --frozen-lockfile' "$LOG")" != 2 ]; then
+  bad "03-repos.sh with repos and vaults installs with the pinned manager and names the vault step" "$out2"$'\n'"$(cat "$LOG")"
+else
+  ok "03-repos.sh with repos and vaults keeps the pinned install and its stops, and names the vault step when done"
 fi
 
 # ---- 05-remote-control.sh with vaults ----------------------------------------
@@ -756,6 +852,149 @@ else
   bad "optional/terminal.sh opens one tmux session per repo and vault" "$out"$'\n'"$(cat "$LOG")"
 fi
 
+# ---- 03-repos.sh: package managers ------------------------------------------
+
+repo_fixture() { # <dir> <lockfile> [package.json]
+  fresh_home
+  mkdir -p "$T/home/Workspace/$1/.git"
+  touch "$T/home/Workspace/$1/$2"
+  [ -z "${3:-}" ] || printf '%s\n' "$3" >"$T/home/Workspace/$1/package.json"
+  : >"$LOG"
+}
+repos() { run REPOS="app=org/app" "$@" bash "$REPO/scripts/03-repos.sh" 2>&1; }
+
+repo_fixture app bun.lock '{"packageManager": "bun@1.4.2+sha512.abc"}'
+out=$(repos) || true
+if ! grep -q '^npx --yes bun@1.4.2 install --frozen-lockfile' "$LOG" || grep -q '^bun install' "$LOG"; then
+  bad "03-repos.sh installs with the bun version a repo's packageManager pins" "$(cat "$LOG")"
+else
+  ok "03-repos.sh installs with the bun version a repo's packageManager pins"
+fi
+repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@12.2.0"}'
+out=$(repos) || true
+if ! grep -q '^npx --yes pnpm@12.2.0 install --frozen-lockfile' "$LOG"; then
+  bad "03-repos.sh installs with the pnpm version a repo's packageManager pins" "$(cat "$LOG")"
+else
+  ok "03-repos.sh installs with the pnpm version a repo's packageManager pins"
+fi
+repo_fixture app bun.lock
+if out=$(repos STUB_BUN_INSTALL=1); then
+  bad "03-repos.sh names a frozen install that failed: exited 0" "$out"
+elif [[ $out != *"app: bun install --frozen-lockfile failed. If the lockfile was written by another bun version, add \"packageManager\": \"bun@<that version>\" to its package.json, or ask a session in app to install its dependencies"* ]]; then
+  bad "03-repos.sh names a frozen install that failed, and what to do" "$out"
+else
+  ok "03-repos.sh names a frozen install that failed, and what to do"
+fi
+repo_fixture app bun.lock '{"packageManager": "bun@1.4.2"}'
+if out=$(repos STUB_NPX_INSTALL=1); then
+  bad "03-repos.sh names a pinned frozen install that failed: exited 0" "$out"
+elif [[ $out != *"app: npx --yes bun@1.4.2 install --frozen-lockfile failed. If the lockfile was written by another bun version than the bun@1.4.2 its package.json pins, correct the pin"* ]]; then
+  bad "03-repos.sh names a pinned frozen install that failed, and what to do" "$out"
+else
+  ok "03-repos.sh names a pinned frozen install that failed, and what to do"
+fi
+# What ran without review is information: the install still counts.
+repo_fixture app package-lock.json
+out=$(repos STUB_NPM_SCRIPTS='{"allowScripts": [{"name": "prisma", "changes": [{"key": "prisma@6.1.0", "change": "pending"}, {"key": "esbuild@0.25.0", "change": "pending"}]}, {"name": "ok", "changes": [{"key": "ok@1.0.0", "change": "allowed"}]}]}') && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out != *"==> For information: dependencies' install scripts no one has reviewed"*"app (npm): prisma@6.1.0, esbuild@0.25.0"* ]] ||
+  [[ $out != *"==> Done"* ]] || grep -q 'install-scripts approve' "$LOG"; then
+  bad "03-repos.sh lists the install scripts npm ran without review, for information" "$out"
+else
+  ok "03-repos.sh lists the install scripts npm ran without review, for information"
+fi
+repo_fixture app package-lock.json
+out=$(repos STUB_NPM_SCRIPTS='not json') && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out != *"app (npm): couldn't be listed, as npm install-scripts ls failed"* ]]; then
+  bad "03-repos.sh says when npm's install scripts can't be listed" "$out"
+else
+  ok "03-repos.sh says when npm's install scripts can't be listed"
+fi
+repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@9.15.9"}'
+out=$(repos) && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out != *"app (pnpm): 9.15.9 runs dependencies' install scripts by default"* ]] || [[ $out != *"==> Done"* ]]; then
+  bad "03-repos.sh says a pin to pnpm before 10 runs install scripts, for information" "$out"
+else
+  ok "03-repos.sh says a pin to pnpm before 10 runs install scripts, for information"
+fi
+for noop in '{}' '{"ignoredBuilds": ["esbuild@0.25.0"]}'; do
+  repo_fixture app pnpm-lock.yaml
+  mkdir -p "$T/home/Workspace/app/node_modules"
+  echo "$noop" >"$T/home/Workspace/app/node_modules/.modules.yaml"
+  touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+  out=$(repos STUB_PNPM_NOOP=1) && rc=0 || rc=$?
+  if [ "$noop" = '{}' ] && { [ "$rc" -ne 0 ] || [[ $out != *"==> Done"* ]]; }; then
+    bad "03-repos.sh reads the inventory a no-op pnpm install left in place" "$out"
+  elif [ "$noop" != '{}' ] && { [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]]; }; then
+    bad "03-repos.sh reads the inventory a no-op pnpm install left in place" "$out"
+  else
+    ok "03-repos.sh reads the inventory a no-op pnpm install left in place ($noop)"
+  fi
+done
+# pnpm 12 on a re-run: the skipped-builds error, with last run's inventory
+repo_fixture app pnpm-lock.yaml
+mkdir -p "$T/home/Workspace/app/node_modules"
+echo '{"ignoredBuilds": ["esbuild@0.25.0"]}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
+touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+out=$(repos STUB_PNPM_IGNORED_AGAIN=1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]] || [[ $out == *"Fix these"* ]]; then
+  bad "03-repos.sh lists pnpm's skipped builds on a re-run that leaves its inventory in place" "$out"
+else
+  ok "03-repos.sh lists pnpm's skipped builds on a re-run that leaves its inventory in place"
+fi
+repo_fixture app pnpm-lock.yaml
+out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0' STUB_PNPM_HOOKFAIL=1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]] || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]]; then
+  bad "03-repos.sh reports a failed pnpm install beside the builds it skipped" "$out"
+else
+  ok "03-repos.sh reports a failed pnpm install beside the builds it skipped"
+fi
+repo_fixture app pnpm-lock.yaml
+if out=$(repos STUB_PNPM_YAML_FLOW='sharp') || [[ $out != *"app (pnpm): unknown, as node_modules/.modules.yaml couldn't be read"* ]]; then
+  bad "03-repos.sh doesn't read a YAML inventory it can't parse as empty" "$out"
+else
+  ok "03-repos.sh doesn't read a YAML inventory it can't parse as empty"
+fi
+repo_fixture app pnpm-lock.yaml
+mkdir -p "$T/home/Workspace/app/node_modules"
+echo '{"ignoredBuilds": ["old@1.0.0"]}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
+touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+if out=$(repos STUB_PNPM_FAIL=1) || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]] || [[ $out == *"old@1.0.0"* ]]; then
+  bad "03-repos.sh reports a failed pnpm install as failed, not from an older inventory" "$out"
+else
+  ok "03-repos.sh reports a failed pnpm install as failed, not from an older inventory"
+fi
+# What was skipped needs the owner, with the repo's pinned manager's command.
+for case in pnpm pnpm-pinned pnpm-modules-dir pnpm-yaml bun bun-pinned bun-workspace; do
+  case $case in
+    pnpm) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0 sharp@0.33.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0, sharp@0.33.0. Approve the ones the owner trusts with: pnpm approve-builds, then pnpm install --frozen-lockfile" ;;
+    pnpm-pinned) repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@12.2.0"}'
+      out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0. Approve the ones the owner trusts with: npx --yes pnpm@12.2.0 approve-builds, then npx --yes pnpm@12.2.0 install --frozen-lockfile" ;;
+    pnpm-modules-dir) repo_fixture app pnpm-lock.yaml
+      echo "modules-dir=vendor" >"$T/home/Workspace/app/.npmrc"
+      out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0. Approve" ;;
+    pnpm-yaml) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_YAML='esbuild@0.25.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0. Approve" ;;
+    bun-pinned) repo_fixture app bun.lock '{"packageManager": "bun@1.4.2"}'
+      out=$(repos STUB_BUN_UNTRUSTED=$'./node_modules/core-js @3.40.0\n » [postinstall]: node x') && rc=0 || rc=$?
+      grep -q '^npx --yes bun@1.4.2 pm untrusted' "$LOG" || out="pm untrusted not run with the pinned bun"$'\n'"$out"
+      want="app (bun): core-js@3.40.0. Approve the ones the owner trusts with: npx --yes bun@1.4.2 pm trust <pkg>" ;;
+    bun) repo_fixture app bun.lock; out=$(repos STUB_BUN_UNTRUSTED=$'bun pm untrusted v1.4.2\n\n./node_modules/core-js @3.40.0\n » [postinstall]: node x\n\n./node_modules/protobufjs @7.4.0\n » [postinstall]: node y') && rc=0 || rc=$?
+      want="app (bun): core-js@3.40.0, protobufjs@7.4.0. Approve the ones the owner trusts with: bun pm trust <pkg>" ;;
+    bun-workspace) repo_fixture app bun.lock '{"workspaces": ["packages/*"]}'; out=$(repos) && rc=0 || rc=$?
+      want="app (bun): unknown, as bun lists no skipped install scripts for workspaces' dependencies" ;;
+  esac
+  if [ "$rc" -eq 0 ] || [[ $out != *"==> Needs the owner"*"$want"* ]] || [[ $out == *"==> Done"* ]] || [[ $out == *"Fix these"* ]] ||
+    [[ $out == "pm untrusted not run"* ]] ||
+    grep -qE 'install-scripts approve|approve-builds|pm trust' "$LOG"; then
+    bad "03-repos.sh lists the install scripts $case skipped for the owner, approves none and doesn't report success" "$out"
+  else
+    ok "03-repos.sh lists the install scripts $case skipped for the owner, approves none and doesn't report success"
+  fi
+done
+
 # ---- laptop/push.sh ----------------------------------------------------------
 
 SENTINEL=SENTINEL999
@@ -875,6 +1114,26 @@ else
   bad "push.sh previews a symlink inside a skill with its target" "$out"
 fi
 push_fixture
+mkdir -p "$T/home/.claude/skills/synced/from-web" "$T/home/.claude/skills/.trash/old"
+echo "synced" >"$T/home/.claude/skills/synced/from-web/SKILL.md"
+echo "deleted" >"$T/home/.claude/skills/.trash/old/SKILL.md"
+printf '@~/Workspace/cli-agents/shared/coding.md\n@~/Workspace/cli-agents/missing.md\n@~/Workspace/not-on-box/notes.md\n' >>"$T/home/.claude/CLAUDE.md"
+ln -s "$T/home/.claude/skills/.trash/old" "$T/home/.claude/skills/good/trashlink"
+out=$(printf 'yes\n' | run STUB_BOX_PRESENT='Workspace/cli-agents/shared/coding.md' bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ] || grep -qE '^skills/(synced|\.trash)|trashlink' <<<"$members" ||
+  [[ $out != *"skills/synced: points into claude.ai's synced skills"* ]] || [[ $out != *"skills/.trash: points into Claude Code's deleted skills"* ]] ||
+  [[ $out != *"skills/good/trashlink: points into Claude Code's deleted skills"* ]]; then
+  bad "push.sh leaves out skills/synced and skills/.trash, and names them" "$out"$'\n'"$members"
+elif [[ $out == *"@~/Workspace/cli-agents/shared/coding.md"* ]] || [[ $out != *"@~/Workspace/cli-agents/missing.md"* ]] ||
+  [[ $out != *"@~/Workspace/not-on-box/notes.md"* ]]; then
+  bad "push.sh flags a ~/Workspace path only when it doesn't exist on the box" "$out"
+else
+  ok "push.sh leaves out skills/synced and skills/.trash, and flags a ~/Workspace path only when it doesn't exist on the box"
+fi
+push_fixture
 rm "$T/home/.claude.json"
 mkfifo "$T/home/.claude.json"
 (
@@ -895,6 +1154,42 @@ if [[ $late != *"skills/good/latelink: points into a backup of Claude Code's sta
   bad "push.sh drops a link to a backup written after it listed the home directory" "$late"
 else
   ok "push.sh drops a link to a backup written after it listed the home directory"
+fi
+
+# A laptop with no ~/.claude, no ~/.claude.json and no git identity: nothing
+# of the owner's is sent, and 04-connectors.sh only lists the account's status.
+fresh_home
+out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) && rc=0 || rc=$?
+n=$(ssh_call_with 04-connectors.sh)
+if [ "$rc" -ne 0 ] || [ -n "$(ssh_call_with tar)" ] || [ -n "$(ssh_call_with 'git config')" ] ||
+  [ -z "$n" ] || [ "$(cat "$T/ssh/$n.in")" != "{}" ] ||
+  [[ $out != *"nothing to copy"* ]] || [[ $out != *"none on this laptop"* ]]; then
+  bad "push.sh on a laptop with no Claude config and no git identity sends nothing" "$out"
+else
+  ok "push.sh on a laptop with no Claude config and no git identity sends nothing"
+fi
+
+push_fixture
+rm "$T/home/.claude.json"
+mkfifo "$T/home/.claude.json"
+(
+  exec 7>"$T/home/.claude.json"
+  mkdir -p "$T/home/.claude/skills/.trash/late"
+  echo "deleted late" >"$T/home/.claude/skills/.trash/late/SKILL.md"
+  echo '{}' >&7
+  exec 7>&-
+  rm -f "$T/home/.claude.json"
+  echo '{}' >"$T/home/.claude.json"
+) &
+writer=$!
+out=$(printf 'yes\n' | run timeout 30 bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+kill "$writer" 2>/dev/null || true
+wait "$writer" || true
+c=$(ssh_call_with tar)
+if [ -z "$c" ] || tar -tf "$T/ssh/$c.in" 2>/dev/null | grep -q '^skills/\.trash' || [[ $out != *"skills/.trash: points into Claude Code's deleted skills"* ]]; then
+  bad "push.sh leaves out a skills/.trash Claude Code creates while it runs" "$out"
+else
+  ok "push.sh leaves out a skills/.trash Claude Code creates while it runs"
 fi
 
 push_fixture
@@ -1017,6 +1312,16 @@ elif [[ $out != *"skipped: git is not installed on this laptop"* ]]; then
 else
   ok "push.sh without git carries on, says so and sends no identity"
 fi
+# A vault-only owner may have no Claude Code config either.
+push_fixture
+rm -rf "$T/home/.claude"
+if ! out=$(printf 'yes\n' | run PATH="$NOGIT_PATH" bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) ||
+  [[ $out != *"nothing to copy"* || $out != *"skipped: git is not installed on this laptop"* ]] ||
+  [ -z "$(ssh_call_with 04-connectors.sh)" ] || [ -n "$(ssh_call_with tar)" ]; then
+  bad "push.sh without git or any config to copy still runs the connectors step" "$out"
+else
+  ok "push.sh without git or any config to copy still runs the connectors step"
+fi
 # A Mac without Apple's command line tools has a git that only offers to
 # install them and fails.
 mkdir -p "$T/nogit/macstub"
@@ -1114,25 +1419,38 @@ else
   ok "04-connectors.sh reports a status list it couldn't read"
 fi
 
-line=$(grep -F 'find /opt/cloud-box' "$REPO/README.md" | grep -F '06-handover.sh' || true)
-mkdir -p "$T/hc/cb/scripts"
-printf '#!/bin/bash\necho HANDOVER-RAN\n' >"$T/hc/cb/scripts/06-handover.sh"
-chmod -R go-w "$T/hc"
-chmod 755 "$T/hc/cb/scripts/06-handover.sh"
-f=${line//\/opt\/cloud-box/$T/hc/cb}
-f=${f//! -uid 0/! -uid $(id -u)}
-clean=$(bash -c "$f" 2>&1) || true
-ln -s nowhere "$T/hc/cb/scripts/link"
-linked=$(bash -c "$f" 2>&1) || true
-rm -rf "$T/hc"
-if [[ $line != *'out=$(find /opt/cloud-box \( -type l -o ! -uid 0 -o -perm /022 \) -print -quit)'* ]] ||
-  [[ $line != *'&& /opt/cloud-box/scripts/06-handover.sh' ]]; then
-  bad "the README's handover line checks the checkout first" "$line"
-elif [ "$clean" != HANDOVER-RAN ] || [[ $linked == *HANDOVER-RAN* ]] || [[ $linked != "refusing: "*"/scripts/link is a symlink"* ]]; then
-  bad "the README's handover line runs the handover only from a clean checkout" "clean: $clean"$'\n'"linked: $linked"
-else
-  ok "the README's handover line runs the handover only from a clean checkout"
-fi
+for step in "02-tailscale-lockdown.sh close" 06-handover.sh; do
+  line=$(grep -F 'find /opt/cloud-box' "$REPO/README.md" | grep -F "/opt/cloud-box/scripts/$step;" || true)
+  mkdir -p "$T/hc/cb/scripts"
+  printf '#!/bin/bash\necho STEP-RAN\n' >"$T/hc/cb/scripts/${step%% *}"
+  chmod -R go-w "$T/hc"
+  chmod 755 "$T/hc/cb/scripts/${step%% *}"
+  f=${line//\/opt\/cloud-box/$T/hc/cb}
+  f=${f//find \/ \/opt -maxdepth 0/find $T $T/hc -maxdepth 0}
+  f=${f//! -uid 0/! -uid $(id -u)}
+  clean=$(bash -c "$f" 2>&1) || true
+  ln -s nowhere "$T/hc/cb/scripts/link"
+  linked=$(bash -c "$f" 2>&1) || true
+  rm "$T/hc/cb/scripts/link"
+  mkdir "$T/hc/cb/locked"
+  chmod 000 "$T/hc/cb/locked"
+  unreadable=$(bash -c "$f" 2>&1) || true
+  chmod 755 "$T/hc/cb/locked"
+  rmdir "$T/hc/cb/locked"
+  chmod 775 "$T/hc"
+  parent=$(bash -c "$f" 2>&1) || true
+  rm -rf "$T/hc"
+  if [[ $line != *'find / /opt -maxdepth 0'* ]]; then
+    bad "the README's $step line checks the checkout and its parents first" "$line"
+  elif [ "$clean" != STEP-RAN ] || [[ $linked == *STEP-RAN* ]] || [[ $linked != *"refusing: "*"/scripts/link (a symlink"* ]] ||
+    [[ $unreadable == *STEP-RAN* ]] || [[ $unreadable != *"refusing: the checkout scan failed"* ]] ||
+    [[ $parent == *STEP-RAN* ]] || [[ $parent != *"refusing: $T/hc ("* ]]; then
+    bad "the README's $step line runs only from a clean checkout under safe parents, and not when the scan fails" \
+      "clean: $clean"$'\n'"linked: $linked"$'\n'"unreadable: $unreadable"$'\n'"parent: $parent"
+  else
+    ok "the README's $step line runs only from a clean checkout under safe parents, and not when the scan fails"
+  fi
+done
 
 # ---- keys: base and handover -------------------------------------------------
 
@@ -1223,7 +1541,7 @@ fi
 handover_fixture
 out=$(run STUB_UID=0 STUB_PUSH_DIFF=1 bash "$REPO/scripts/06-handover.sh" 2>&1) || true
 if [[ $out == *raw.githubusercontent.com* ]] || [[ $out != *"laptop/push.sh here differs from $HEAD_SHA"* ]] ||
-  [[ $out != *'t=$(mktemp '*'/laptop/push.sh.XXXXXX) && git -C '*' show HEAD:laptop/push.sh >"$t" && chmod 755 "$t" && mv "$t" '*' || rm -f "$t"'* ]]; then
+  [[ $out != *'t=$(mktemp '*'/laptop/push.sh.XXXXXX) && git -C '*' show HEAD:laptop/push.sh >"$t" && chmod 755 "$t" && mv "$t" '*' || { rm -f "$t"; false; }'* ]]; then
   bad "handover prints no laptop line when laptop/push.sh differs from the commit" "$out"
 else
   ok "handover prints no laptop line when laptop/push.sh differs from the commit"

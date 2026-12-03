@@ -60,4 +60,8 @@ Handover done.
   Operator: close every session you have open on this box now.
   Owner: from your phone, open a session in one repo and ask it something
   short. That shows the box works as delivered.
+  Owner: then set root's new password in Netcup's Server Control Panel, your
+  server → Access → "Set Root Password". If it needs the server powered off,
+  power it off, set the password, then start it: every server comes back by
+  itself. Until then the emailed password still opens the console.
 MSG

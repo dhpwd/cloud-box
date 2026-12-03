@@ -40,8 +40,9 @@ Owner's steps, now:
      the Tailscale admin console
   2. Install Tailscale on your laptop and sign in to the same account
   3. From the laptop, connect once:  ssh $BOX_USER@$TS_NAME
-  4. Sign in as root in the provider's web console (the README says where the
-     root password comes from)
+  4. In Netcup's web console (Server Control Panel → Screen), sign in as root
+     with the password from the delivery email, then exit. The console may use a
+     German keyboard layout, so a refused password is most likely that
 
 Then 'close' – straight away if you are building your own box, or as the last
 configuration step if you are building it for someone else (see the README).
@@ -126,10 +127,12 @@ CONF
 
   cat <<MSG
 
-Public SSH is closed. Netcup has no cloud firewall in front of the box, so ufw
-above is the whole firewall – there is no second layer to configure, and none to
-fall back on if these rules are wrong. Tailscale adds firewall chains of its own
-beside ufw's, which 06-handover.sh prints in full.
+Public SSH is closed. Netcup's control-panel firewall (Firewall Policies)
+accepts all incoming traffic by default, allows ping, and blocks outgoing SMTP,
+SMTPS and submission, so ufw above is the only inbound filter, with nothing to
+fall back on if these rules are wrong. An agent can't send mail over SMTP.
+Tailscale adds firewall chains of its own beside ufw's, which 06-handover.sh
+prints in full.
 
 Way back in if the tailnet breaks: the Netcup control panel's remote console.
 MSG

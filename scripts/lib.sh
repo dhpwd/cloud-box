@@ -19,6 +19,8 @@ CLOUD_BOX_RUN_DIR=${CLOUD_BOX_RUN_DIR:-/run/cloud-box}
 SSHD_CONFIG=${SSHD_CONFIG:-/etc/ssh/sshd_config}
 SSHD_CONFIG_D=${SSHD_CONFIG_D:-/etc/ssh/sshd_config.d}
 ROOT_AUTHORIZED_KEYS=${ROOT_AUTHORIZED_KEYS:-/root/.ssh/authorized_keys}
+APT_CONF_D=${APT_CONF_D:-/etc/apt/apt.conf.d}
+HOSTS_FILE=${HOSTS_FILE:-/etc/hosts}
 
 HANDED_OVER_MARKER="$CLOUD_BOX_STATE_DIR/handed-over"
 # shellcheck disable=SC2034 # read by the scripts that source this
@@ -27,7 +29,7 @@ CLOSE_LOCK="$CLOUD_BOX_RUN_DIR/close.lock"
 KEYS_LOCK="$CLOUD_BOX_RUN_DIR/keys.lock"
 GRANTS_FILE="$CLOUD_BOX_STATE_DIR/operator-grant"
 
-INPUT_NAMES="BOX_USER OPERATOR_PUBKEY REPOS VAULTS RC_REPOS RC_SPAWN RC_CAPACITY"
+INPUT_NAMES="BOX_USER OPERATOR_PUBKEY REPOS VAULTS RC_REPOS RC_SPAWN RC_CAPACITY BOX_HOSTNAME"
 
 die() {
   printf '!! %s\n' "$*" >&2
@@ -168,6 +170,9 @@ read_inputs() {
   done
   RC_CAPACITY=${RC_CAPACITY:-}
   [ -z "$RC_CAPACITY" ] || [[ $RC_CAPACITY =~ ^[1-9][0-9]*$ ]] || die "RC_CAPACITY=$RC_CAPACITY: use a whole number from 1, or leave it unset"
+  BOX_HOSTNAME=${BOX_HOSTNAME:-cloud-box}
+  [[ $BOX_HOSTNAME =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] ||
+    die "BOX_HOSTNAME=$BOX_HOSTNAME: use lower-case letters, digits and hyphens, at most 63, not starting or ending with a hyphen"
 }
 
 # The lockdown's close and the handover both take this lock without waiting,
@@ -264,7 +269,7 @@ print_push_line() {
   # assume-unchanged can't hide.
   blob=$(git -C "$CLOUD_BOX_DIR" rev-parse "$commit:laptop/push.sh" 2>/dev/null || true)
   if [ -z "$blob" ] || [ "$(git -C "$CLOUD_BOX_DIR" hash-object --no-filters laptop/push.sh 2>/dev/null)" != "$blob" ]; then
-    echo "    !! laptop/push.sh here differs from $commit, so there is no line for the laptop. Commit and push the change, or undo it with: t=\$(mktemp $(printf '%q' "$CLOUD_BOX_DIR/laptop/push.sh.XXXXXX")) && git -C $(printf '%q' "$CLOUD_BOX_DIR") show HEAD:laptop/push.sh >\"\$t\" && chmod 755 \"\$t\" && mv \"\$t\" $(printf '%q' "$CLOUD_BOX_DIR/laptop/push.sh") || rm -f \"\$t\""
+    echo "    !! laptop/push.sh here differs from $commit, so there is no line for the laptop. Commit and push the change, or undo it with: t=\$(mktemp $(printf '%q' "$CLOUD_BOX_DIR/laptop/push.sh.XXXXXX")) && git -C $(printf '%q' "$CLOUD_BOX_DIR") show HEAD:laptop/push.sh >\"\$t\" && chmod 755 \"\$t\" && mv \"\$t\" $(printf '%q' "$CLOUD_BOX_DIR/laptop/push.sh") || { rm -f \"\$t\"; false; }"
     return 0
   fi
   [ "$CLOUD_BOX_DIR" = /opt/cloud-box ] || box_repo="BOX_REPO=$(printf '%q' "$CLOUD_BOX_DIR") "
@@ -466,6 +471,27 @@ take_keys_lock() {
 
 # The handover removes the key the base granted, so the grant is recorded
 # where only root can change it.
+# Tailscale's name for the box and the name the Claude apps show for it both
+# come from the hostname, so it is set before Tailscale comes up. Debian maps
+# the machine's own name to 127.0.1.1.
+set_box_hostname() {
+  local tmp
+  hostnamectl set-hostname "$BOX_HOSTNAME"
+  tmp=$(mktemp "$HOSTS_FILE.XXXXXX")
+  { grep -v '^127\.0\.1\.1[[:space:]]' "$HOSTS_FILE" || true; printf '127.0.1.1\t%s\n' "$BOX_HOSTNAME"; } >"$tmp"
+  chmod 644 "$tmp"
+  mv "$tmp" "$HOSTS_FILE"
+}
+
+# A patched kernel, or a library a running process holds open, only takes
+# effect after a restart. unattended-upgrades restarts the box at 04:00 box
+# time when an update leaves /var/run/reboot-required, and only then. The file
+# sorts after the package's own 50unattended-upgrades, so it wins.
+write_auto_reboot() {
+  printf '%s\n' 'Unattended-Upgrade::Automatic-Reboot "true";' \
+    'Unattended-Upgrade::Automatic-Reboot-Time "04:00";' >"$APT_CONF_D/52cloud-box-reboot"
+}
+
 grant_operator_key() {
   local file line
   file=$(user_authorized_keys)

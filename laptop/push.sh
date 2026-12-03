@@ -80,6 +80,14 @@ CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 TOP_FILES = ["CLAUDE.md", "settings.json", "keybindings.json"]
 TOP_DIRS = ["skills", "agents", "commands", "rules", "output-styles", "hooks"]
 SKIP = {".DS_Store", ".git", "node_modules", "__pycache__"}
+# Claude Code writes these itself, on the box as on the laptop.
+NOT_COPIED = {
+    "skills/synced": "claude.ai's synced skills, which Claude Code on the box fetches itself",
+    "skills/.trash": "Claude Code's deleted skills",
+}
+# The paths under ~/Workspace the copied files name that exist on the box,
+# read from the box before the report: those load there too.
+BOX_PRESENT = set(p for p in os.environ.get("PUSH_BOX_PRESENT", "").splitlines() if p)
 HISTORY = re.compile(r"^(history\.jsonl|\.?[A-Za-z0-9_]*history|.+\.history)$", re.I)
 MANIFEST = os.environ.get("PUSH_MANIFEST", "")
 STAGE = os.environ.get("PUSH_STAGE", "")
@@ -140,7 +148,7 @@ FORBIDDEN_DIRS = [(ident(d), why) for d, why in [
     (os.path.join(CLAUDE, "plugins"), "~/.claude/plugins"),
     (os.path.join(HOME, ".ssh"), "~/.ssh"),
     (os.path.join(CLAUDE, "backups"), "~/.claude/backups"),
-] + [(os.path.join(CLAUDE, e), "the excluded ~/.claude/" + e) for e in excludes] if ident(d)]
+] + [(os.path.join(CLAUDE, n), why) for n, why in NOT_COPIED.items()] + [(os.path.join(CLAUDE, e), "the excluded ~/.claude/" + e) for e in excludes] if ident(d)]
 
 
 def forbidden(rp):
@@ -178,6 +186,12 @@ def collect():
             dropped.append((name, "a broken symlink"))
             return
         rp = real(lp)
+        # By path too, for a folder Claude Code creates after the listing
+        # above. The identity check catches another spelling of one that exists.
+        for n, why in NOT_COPIED.items():
+            if under(rp, real(os.path.join(CLAUDE, n))):
+                dropped.append((name, "points into " + why))
+                return
         why = forbidden(rp)
         if why:
             dropped.append((name, "points into " + why))
@@ -329,6 +343,44 @@ def landed(path, names):
     return any(under(n, rel) for n in names)
 
 
+def on_box(path):
+    """True if a laptop path under ~/Workspace exists on the box."""
+    return os.path.relpath(os.path.normpath(path), HOME) in BOX_PRESENT
+
+
+def references(name, text, names):
+    """(shown_as, target) for each path a copied file names that wasn't sent."""
+    base = os.path.dirname(os.path.join(CLAUDE, name))
+    hits = [(m.group(0), m.group(1)) for m in IMPORT.finditer(text)]
+    hits += [(m.group(0), m.group(0)) for m in HOMEPATH.finditer(text)]
+    for shown_as, path in hits:
+        target = os.path.normpath(expand(path, base))
+        if not landed(target, names):
+            yield shown_as, target
+
+
+def staged_texts(names):
+    for i, name in enumerate(names):
+        try:
+            with open(staged_path(i), encoding="utf-8") as fh:
+                yield name, fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+
+
+def workspace_refs():
+    """The paths under ~/Workspace the copied files name, relative to the home."""
+    names = approved()
+    ws = os.path.join(HOME, "Workspace")
+    out = set()
+    for name, text in staged_texts(names):
+        for _, target in references(name, text, names):
+            if under(target, ws):
+                out.add(os.path.relpath(target, HOME))
+    for p in sorted(out):
+        print(p)
+
+
 def expand(p, base):
     for prefix in ("~/", "$HOME/", "${HOME}/"):
         if p.startswith(prefix):
@@ -339,22 +391,12 @@ def expand(p, base):
 def report():
     names = approved()
     users, outside = [], []
-    for i, name in enumerate(names):
-        rp = staged_path(i)
-        try:
-            with open(rp, encoding="utf-8") as fh:
-                text = fh.read()
-        except (OSError, UnicodeDecodeError):
-            continue
+    for name, text in staged_texts(names):
         if "/Users/" in text or HOME + "/" in text:
             users.append(name)
-        base = os.path.dirname(os.path.join(CLAUDE, name))
         found, seen = [], set()
-        hits = [(m.group(0), m.group(1)) for m in IMPORT.finditer(text)]
-        hits += [(m.group(0), m.group(0)) for m in HOMEPATH.finditer(text)]
-        for shown_as, path in hits:
-            target = os.path.normpath(expand(path, base))
-            if target not in seen and not landed(target, names):
+        for shown_as, target in references(name, text, names):
+            if target not in seen and not on_box(target):
                 seen.add(target)
                 found.append(shown_as)
         if found:
@@ -363,12 +405,14 @@ def report():
     print("Copied into ~/.claude on the box:")
     for k in dict.fromkeys(entry_key(n) for n in names):
         print("  " + k)
+    if not names:
+        print("  (nothing)")
     if users:
         print("\nMention /Users/ or this laptop's home directory, which the box doesn't have. Fix by hand:")
         for n in users:
             print("  " + n)
     if outside:
-        print("\nImport or name a path outside what was sent, which loads nothing on the box. Fix by hand:")
+        print("\nImport or name a path that wasn't sent and isn't in a folder the box has in ~/Workspace, so it loads nothing there. Fix by hand:")
         for n, found in outside:
             more = " (+%d more)" % (len(found) - 5) if len(found) > 5 else ""
             print("  %s: %s%s" % (n, ", ".join(found[:5]), more))
@@ -400,8 +444,12 @@ elif mode == "preview":
 elif mode == "connectors":
     servers = user_servers()
     json.dump({n: servers[n] for n in chosen}, sys.stdout)
+elif mode == "count":
+    print(len(approved()))
 elif mode == "archive":
     archive()
+elif mode == "workspace-refs":
+    workspace_refs()
 elif mode == "report":
     report()
 else:
@@ -470,7 +518,9 @@ echo "    link: open it in a browser, approve, and the copy carries on."
 
 failed=0
 echo "==> Config"
-if ! py archive "$CHOSEN" | remote 'mkdir -p ~/.claude && tar -x -f - -C ~/.claude --no-same-owner'; then
+if [ "$(py count "$CHOSEN")" = 0 ]; then
+  echo "    nothing to copy"
+elif ! py archive "$CHOSEN" | remote 'mkdir -p ~/.claude && tar -x -f - -C ~/.claude --no-same-owner'; then
   echo "!! Copying the config failed, so nothing else was sent. Fix the error above and run this again." >&2
   exit 1
 fi
@@ -497,5 +547,13 @@ else
 fi
 
 echo
+# Which of the ~/Workspace paths the copied files name exist on the box, so the
+# report flags only the ones that don't.
+refs=$(py workspace-refs "$CHOSEN")
+PUSH_BOX_PRESENT=
+# shellcheck disable=SC2016 # $HOME and $p expand on the box
+[ -z "$refs" ] || PUSH_BOX_PRESENT=$(printf '%s\n' "$refs" |
+  remote 'while IFS= read -r p; do [ ! -e "$HOME/$p" ] || printf "%s\n" "$p"; done' || true)
+export PUSH_BOX_PRESENT
 py report "$CHOSEN"
 exit "$failed"

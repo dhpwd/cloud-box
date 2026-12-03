@@ -36,6 +36,9 @@ grep -q '^en_GB.UTF-8 UTF-8' /etc/locale.gen || echo 'en_GB.UTF-8 UTF-8' >> /etc
 locale-gen
 update-locale LANG=en_GB.UTF-8
 
+echo "==> Hostname: $BOX_HOSTNAME"
+set_box_hostname
+
 echo "==> GitHub CLI"
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
@@ -95,6 +98,8 @@ cat > /etc/apt/apt.conf.d/20auto-upgrades <<'CONF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 CONF
+write_auto_reboot
+echo "    an update that needs a restart restarts the box at 04:00 box time ($(timedatectl show -p Timezone --value 2>/dev/null || echo "time zone unknown"))"
 # The timers do the upgrading. unattended-upgrades.service is only the hook
 # that finishes an upgrade at shutdown.
 systemctl enable --now unattended-upgrades apt-daily.timer apt-daily-upgrade.timer
