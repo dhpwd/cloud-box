@@ -197,7 +197,7 @@ scp -r <folder on the laptop> <box user>@<box name>:<where it goes, such as Work
 scp -r <vault on the laptop>/.claude <box user>@<box name>:Workspace/<vault dir>/
 ```
 
-The last one is for the Obsidian route, after `optional/obsidian-sync.sh` has created the vault's folder: the sync doesn't carry `.claude`, so it lives only on the box from then on. `scp -r` follows symlinks, so first run `find <vault on the laptop>/.claude -type l`, and copy the folder only if it prints nothing: a link can lead to files `push.sh` leaves out, such as a sign-in or session history. Never copy a whole vault folder with the second line. Sync already carries its notes, and a copy over the synced folder can overwrite newer notes, which Sync then sends back to the remote vault.
+The last one is for the Obsidian route, after `optional/obsidian-sync.sh` has created the vault's folder: the sync doesn't carry `.claude`, so it lives only on the box from then on. `scp -r` follows symlinks and copies hard-linked files, so first run `find <vault on the laptop>/.claude \( -type l -o -type f -links +1 \)`, and copy the folder only if it prints nothing: a link can lead to files `push.sh` leaves out, such as a sign-in or session history. Never copy a whole vault folder with the second line. Sync already carries its notes, and a copy over the synced folder can overwrite newer notes, which Sync then sends back to the remote vault.
 
 ### 6. Connector sign-ins and the trust step (box user)
 
@@ -363,7 +363,7 @@ Work in an Obsidian vault on Obsidian Sync needs no GitHub repo. `optional/obsid
 
 Obsidian's help says to back up a vault before syncing it headless ([obsidian.md/help/sync/headless](https://obsidian.md/help/sync/headless)). The owner's copy of the vault folder on the laptop is that backup. Sync needs the owner's own active Obsidian Sync plan.
 
-**What the sync doesn't carry:** files and folders whose names start with a dot. Obsidian's help excepts the vault's `.obsidian` settings folder ([obsidian.md/help/sync/settings](https://obsidian.md/help/sync/settings)), but the headless client carries settings only where `ob sync-config` turns a category on, and this setup turns on none (read from the 0.0.14 source). So `.git`, `.claude`, and a vault's settings and plugins stay where they are. A vault's `.claude` folder is copied once with step 5's last copy line, after the script has created the folder, and then lives only on the box.
+**What the sync doesn't carry:** files and folders whose names start with a dot. Obsidian's help excepts the vault's `.obsidian` settings folder ([obsidian.md/help/sync/settings](https://obsidian.md/help/sync/settings)), but the headless client carries settings only where `ob sync-config` turns a category on, and this setup turns on none (read from the 0.0.14 source). So `.git`, `.claude`, and a vault's settings and plugins stay where they are. A vault's `.claude` folder is copied once with step 5's last copy line, after the script has created the folder, and then lives only on the box. Nor does the sync carry attachments other than images, audio, video and PDFs, so a Word or Excel file in the vault doesn't reach the box.
 
 **Remote Control in a vault without git:** a server runs there like one in a repo, with two features missing. `RC_SPAWN=worktree` needs a git repository, so the inputs check refuses it while such a vault has a server, and the app's diff pane shows changes only in a git repository ([Remote Control docs](https://code.claude.com/docs/en/remote-control), read 27/11/2026).
 
@@ -381,7 +381,7 @@ ob logout                                                  # sign the box out of
 
 The box has one guard: it won't start a sync whose folder isn't there. An empty or half-filled folder in its place gets past that, and Sync then deletes the notes that aren't in it.
 
-- To move or remove a vault on the box, stop its sync and unlink it first, with the commands above. The notes in Obsidian stay as they are
+- To move or remove a vault on the box, stop its sync and unlink it first, with the commands above. The notes in Obsidian stay as they are. Then change or take out its entry in `VAULTS` (and `RC_REPOS`, if that names it) in `box.env`, or the next run of `optional/obsidian-sync.sh` links it again
 - If a folder has already gone missing, stop the sync of every vault affected before anything else. Don't put an empty folder in its place, and don't run `optional/obsidian-sync.sh`, which starts every vault's sync, until every file is back
 - Notes already deleted come back from Obsidian Sync's version history, or from the owner's own copy of the vault
 
