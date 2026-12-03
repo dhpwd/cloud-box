@@ -197,7 +197,7 @@ scp -r <folder on the laptop> <box user>@<box name>:<where it goes, such as Work
 scp -r <vault on the laptop>/.claude <box user>@<box name>:Workspace/<vault dir>/
 ```
 
-The last one is for the Obsidian route, after `optional/obsidian-sync.sh` has created the vault's folder: Obsidian Sync doesn't carry `.claude`, so it lives only on the box from then on. Never copy a whole vault folder with the second line. Sync already carries its notes, and a copy over the synced folder can overwrite newer notes, which Sync then sends back to the remote vault.
+The last one is for the Obsidian route, after `optional/obsidian-sync.sh` has created the vault's folder: the sync doesn't carry `.claude`, so it lives only on the box from then on. `scp -r` follows symlinks, so first run `find <vault on the laptop>/.claude -type l`, and copy the folder only if it prints nothing: a link can lead to files `push.sh` leaves out, such as a sign-in or session history. Never copy a whole vault folder with the second line. Sync already carries its notes, and a copy over the synced folder can overwrite newer notes, which Sync then sends back to the remote vault.
 
 ### 6. Connector sign-ins and the trust step (box user)
 
@@ -363,7 +363,7 @@ Work in an Obsidian vault on Obsidian Sync needs no GitHub repo. `optional/obsid
 
 Obsidian's help says to back up a vault before syncing it headless ([obsidian.md/help/sync/headless](https://obsidian.md/help/sync/headless)). The owner's copy of the vault folder on the laptop is that backup. Sync needs the owner's own active Obsidian Sync plan.
 
-**What Obsidian Sync doesn't carry:** files and folders whose names start with a dot, except the vault's `.obsidian` folder ([obsidian.md/help/sync/settings](https://obsidian.md/help/sync/settings)). So `.git` and `.claude` stay where they are. A vault's `.claude` folder is copied once with step 5's last copy line, after the script has created the folder, and then lives only on the box.
+**What the sync doesn't carry:** files and folders whose names start with a dot. Obsidian's help excepts the vault's `.obsidian` settings folder ([obsidian.md/help/sync/settings](https://obsidian.md/help/sync/settings)), but the headless client carries settings only where `ob sync-config` turns a category on, and this setup turns on none (read from the 0.0.14 source). So `.git`, `.claude`, and a vault's settings and plugins stay where they are. A vault's `.claude` folder is copied once with step 5's last copy line, after the script has created the folder, and then lives only on the box.
 
 **Remote Control in a vault without git:** a server runs there like one in a repo, with two features missing. `RC_SPAWN=worktree` needs a git repository, so the inputs check refuses it while such a vault has a server, and the app's diff pane shows changes only in a git repository ([Remote Control docs](https://code.claude.com/docs/en/remote-control), read 27/11/2026).
 
@@ -376,6 +376,8 @@ systemctl --user disable --now obsidian-sync@<vault dir>.service   # stop the sy
 ob sync-unlink --path ~/Workspace/<vault dir>              # then remove the link and its stored key
 ob logout                                                  # sign the box out of Obsidian
 ```
+
+**Never move, delete or re-clone a synced vault's folder on the box** while its link is in place. The sync takes the missing notes as deleted and deletes them from the remote vault too, at its next start if it isn't running. Stop and unlink it first, as above. If a folder has gone missing, stop the sync before anything else. Then either put the folder back and, once every note is in it, run `optional/obsidian-sync.sh`, or unlink it and run the script, which downloads the notes into a new folder.
 
 **A sign-in Obsidian refuses after setup** doesn't stop a sync: `ob` keeps retrying, `systemctl` still shows the unit active, and its journal shows "Failed to authenticate". The fix is `ob logout`, `ob login`, then `optional/obsidian-sync.sh` again, which restarts every sync that started before the new sign-in.
 
