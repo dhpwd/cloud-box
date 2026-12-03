@@ -377,7 +377,13 @@ ob sync-unlink --path ~/Workspace/<vault dir>              # then remove the lin
 ob logout                                                  # sign the box out of Obsidian
 ```
 
-**Never move, delete or re-clone a synced vault's folder on the box** while its link is in place. The sync takes the missing notes as deleted and deletes them from the remote vault too, at its next start if it isn't running. Stop and unlink it first, as above. If one has gone missing, stop the sync of every vault affected, and don't run `optional/obsidian-sync.sh`, which starts them all, until every file is back. Notes already deleted come back from Obsidian Sync's version history or the owner's copy of the vault.
+**Don't move, rename, delete or replace a synced vault's folder on the box.** Obsidian Sync copies deletions as well as edits. If notes go missing from that folder, Sync can delete them from Obsidian on every device: the phone, the laptop and the rest.
+
+The box has one guard: it won't start a sync whose folder isn't there. An empty or half-filled folder in its place gets past that, and Sync then deletes the notes that aren't in it.
+
+- To move or remove a vault on the box, stop its sync and unlink it first, with the commands above. The notes in Obsidian stay as they are
+- If a folder has already gone missing, stop the sync of every vault affected before anything else. Don't put an empty folder in its place, and don't run `optional/obsidian-sync.sh`, which starts every vault's sync, until every file is back
+- Notes already deleted come back from Obsidian Sync's version history, or from the owner's own copy of the vault
 
 **A sign-in Obsidian refuses after setup** doesn't stop a sync: `ob` keeps retrying, `systemctl` still shows the unit active, and its journal shows "Failed to authenticate". The fix is `ob logout`, `ob login`, then `optional/obsidian-sync.sh` again, which restarts every sync that started before the new sign-in.
 

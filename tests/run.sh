@@ -137,12 +137,18 @@ stub ip6tables 'echo "-P INPUT DROP"'
 stub id 'case $1 in -u) echo "${STUB_UID:-1000}" ;; -un) echo "${STUB_USER:-agent}" ;; *) exec /usr/bin/id "$@" ;; esac'
 stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 stub loginctl 'echo "${STUB_LINGER:-yes}"'
-# A unit started or restarted is active from then on, unless STUB_DOWN is set.
+# A unit started or restarted is active from then on, unless STUB_DOWN is set,
+# or it is a sync whose unit file names a working directory that is missing.
 # A unit reports it became active at STUB_STARTED_AT, or now.
 stub systemctl 'u=${!#}
 case " $* " in
   *" is-active "*) [ -z "${STUB_DOWN:-}" ] && { [ "${STUB_ACTIVE:-no}" = yes ] || [ -e "$STUB_DIR/active/$u" ]; } ;;
-  *" start "* | *" restart "*) mkdir -p "$STUB_DIR/active"; touch "$STUB_DIR/active/$u" ;;
+  *" start "* | *" restart "*) mkdir -p "$STUB_DIR/active"; rm -f "$STUB_DIR/active/$u"
+    case $u in obsidian-sync@*)
+      d=${u#obsidian-sync@}
+      if grep -qsx "WorkingDirectory=%h/Workspace/%i" "$HOME/.config/systemd/user/obsidian-sync@.service" && [ ! -d "$HOME/Workspace/${d%.service}" ]; then exit 0; fi ;;
+    esac
+    touch "$STUB_DIR/active/$u" ;;
   *" show "*ActiveEnterTimestamp*) echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
   *" show "*) echo 4242 ;;
   *list-units*)
@@ -683,6 +689,8 @@ elif [ "$setups" != "ob sync-setup --vault id-notes --path $T/home/Workspace/not
   bad "obsidian-sync.sh first run links each vault once, by its resolved ID" "$setups"
 elif [ ! -f "$OB_UNIT" ] || ! grep -qxF "ExecStart=/bin/bash -lc 'unset OBSIDIAN_AUTH_TOKEN; exec ob sync --continuous --path %h/Workspace/%i'" "$OB_UNIT"; then
   bad "obsidian-sync.sh first run writes the unit" "$(cat "$OB_UNIT" 2>&1)"
+elif ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT"; then
+  bad "obsidian-sync.sh first run's unit starts only in a folder that exists" "$(cat "$OB_UNIT")"
 elif ! restarted_each_vault; then
   bad "obsidian-sync.sh first run starts each unit" "$(cat "$LOG")"
 elif [[ $first != *"notes ($T/home/Workspace/notes): Personal Notes, active"* || $first != *"journal ($T/home/Workspace/journal): Journal, active"* ]]; then
@@ -773,6 +781,31 @@ if [[ $fixed == *"note: obsidian-sync@team.service is set up but not in VAULTS"*
   ok "obsidian-sync.sh names, and leaves alone, a unit for a vault no longer in VAULTS"
 else
   bad "obsidian-sync.sh names, and leaves alone, a unit for a vault no longer in VAULTS" "$fixed"$'\n'"$(cat "$LOG")"
+fi
+
+# A box built before the unit named a working directory.
+: >"$LOG"
+sed -i '/^WorkingDirectory=/d' "$OB_UNIT"
+upgraded=$(obsync REPOS="notes=org/notes") && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qx 'systemctl --user daemon-reload' "$LOG" ||
+  grep -q '^ob sync-setup' "$LOG" || ! restarted_each_vault; then
+  bad "obsidian-sync.sh gives an older box's unit its working directory and restarts every sync" "$upgraded"$'\n'"$(cat "$LOG")"
+else
+  ok "obsidian-sync.sh gives an older box's unit its working directory and restarts every sync"
+fi
+
+# A linked vault whose folder is missing, with the lines systemd logs for it.
+ob_fixture
+mkdir -p "$T/home/Workspace/journal"
+printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
+printf '%s' "$T/home/Workspace/journal" >"$T/ob/links/id-journal"
+if out=$(obsync STUB_JOURNAL=$'obsidian-sync@notes.service: Changing to the requested working directory failed: No such file or directory\nobsidian-sync@notes.service: Failed at step CHDIR spawning /bin/bash: No such file or directory'); then
+  bad "obsidian-sync.sh reports a vault whose folder is missing as down: exited 0" "$out"
+elif [[ $out != *"!! notes: not active"* || $out != *"Changing to the requested working directory failed: No such file or directory"* ||
+  $out == *"signed out"* || $out != *"journal ($T/home/Workspace/journal): Journal, active"* ]] || [ -e "$T/home/Workspace/notes" ]; then
+  bad "obsidian-sync.sh reports a vault whose folder is missing as down, with systemd's cause, and the rest as active" "$out"
+else
+  ok "obsidian-sync.sh reports a vault whose folder is missing as down, with systemd's cause, and the rest as active"
 fi
 
 # A unit that is down after the wait: ob puts the subscription and a deleted

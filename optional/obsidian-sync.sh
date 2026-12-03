@@ -219,7 +219,9 @@ done
 mkdir -p "$UNITS"
 # bash -lc, because nvm's Node reaches PATH only through ~/.profile. A login
 # file could also export OBSIDIAN_AUTH_TOKEN, so the unit clears it and uses
-# the stored sign-in this script checked.
+# the stored sign-in this script checked. WorkingDirectory stops a start in a
+# missing folder: ob would recreate it, read it as every note deleted, and
+# delete them from the remote vault.
 unit_text=$(
   cat <<'UNIT'
 [Unit]
@@ -229,6 +231,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+WorkingDirectory=%h/Workspace/%i
 ExecStart=/bin/bash -lc 'unset OBSIDIAN_AUTH_TOKEN; exec ob sync --continuous --path %h/Workspace/%i'
 Restart=always
 RestartSec=30
