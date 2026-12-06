@@ -21,7 +21,7 @@ case "${1:-}" in
   *) die "usage: ${0##*/} [--replace] < servers.json" ;;
 esac
 
-command -v claude >/dev/null || die "claude is not on PATH – run 01-base.sh first"
+require_on_path claude "$HOME/.local/bin/claude" "it is installed in ~/.local/bin"
 cd "$HOME"
 
 input=$(cat)

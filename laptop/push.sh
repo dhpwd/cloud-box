@@ -80,10 +80,12 @@ CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 TOP_FILES = ["CLAUDE.md", "settings.json", "keybindings.json"]
 TOP_DIRS = ["skills", "agents", "commands", "rules", "output-styles", "hooks"]
 SKIP = {".DS_Store", ".git", "node_modules", "__pycache__"}
-# Claude Code writes these itself, on the box as on the laptop.
+# Written on the box itself: by Claude Code, as on the laptop, or by
+# 05-remote-control.sh.
 NOT_COPIED = {
     "skills/synced": "claude.ai's synced skills, which Claude Code on the box fetches itself",
     "skills/.trash": "Claude Code's deleted skills",
+    "skills/cloud-box": "the box skill, which 05-remote-control.sh installs",
 }
 # The paths under ~/Workspace the copied files name that exist on the box,
 # read from the box before the report: those load there too.
@@ -131,10 +133,14 @@ def ident(p):
         return None
 
 
-FORBIDDEN_FILES = {
-    ident(CLAUDE_JSON): "Claude Code's own state (~/.claude.json)",
-    ident(os.path.join(CLAUDE, ".credentials.json")): "Claude Code's sign-in",
-}
+# Matched by device and inode, and in forbidden() by where they resolve too:
+# either file, or the file it links to, can be replaced after its identity
+# is read here.
+SECRET_FILES = [
+    (CLAUDE_JSON, "Claude Code's own state (~/.claude.json)"),
+    (os.path.join(CLAUDE, ".credentials.json"), "Claude Code's sign-in"),
+]
+FORBIDDEN_FILES = {ident(p): why for p, why in SECRET_FILES}
 # Older Claude Code kept backups beside ~/.claude.json. They are found by
 # listing the home directory, so no character in its path is read as a
 # pattern, and matched by device and inode, so a link that spells the path
@@ -152,11 +158,19 @@ FORBIDDEN_DIRS = [(ident(d), why) for d, why in [
 
 
 def forbidden(rp):
-    if ident(rp) in FORBIDDEN_FILES:
-        return FORBIDDEN_FILES[ident(rp)]
-    # By name too, where the path resolves, for a backup written after the
-    # listing above.
-    if ident(os.path.dirname(rp)) == ident(HOME) and os.path.basename(rp).lower().startswith(".claude.json.backup"):
+    # Looked up once: the file can be replaced between two looks.
+    why = FORBIDDEN_FILES.get(ident(rp))
+    if why:
+        return why
+    # By folder and name too, for a file replaced since its identity was
+    # read and a backup written after the listing above. The name is
+    # compared in lower case, as a Mac's volume does.
+    parent, name = ident(os.path.dirname(rp)), os.path.basename(rp).lower()
+    for p, why in SECRET_FILES:
+        t = real(p)
+        if name == os.path.basename(t).lower() and parent == ident(os.path.dirname(t)):
+            return why
+    if parent == ident(HOME) and name.startswith(".claude.json.backup"):
         return "a backup of Claude Code's state (~/.claude.json.backup)"
     if os.path.isfile(rp) and HISTORY.match(os.path.basename(rp)):
         return "a history file"
@@ -331,16 +345,22 @@ def archive():
 
 
 IMPORT = re.compile(r"(?<![\w.@])@((?:~|\$HOME|\$\{HOME\}|\.{1,2})?/[^\s'\"`)\]>,;]+|[^\s'\"`)\]>,;@]+\.md)")
-HOMEPATH = re.compile(r"(?:~|\$HOME|\$\{HOME\})/[^\s'\"`)\]>,;:*]+")
+HOMEPATH = re.compile(r"(?:~|\$HOME|\$\{HOME\})/[^\s'\"`)\]>,;:*}]+")
+# A placeholder, such as ~/Workspace/<repo> or {skills}, names no real path.
+PLACEHOLDER = re.compile(r"[<{}$]")
+HOME_PREFIX = re.compile(r"^(?:~|\$HOME|\$\{HOME\})/")
+# Only < and { mark a placeholder here: /Users/$USER/... is a real Mac path.
+USERS = re.compile(r"(?:/Users/|%s/)(?![<{])" % re.escape(HOME))
 
 
 def landed(path, names):
-    """True if a laptop path resolves to something that was sent."""
+    """True if a laptop path resolves to something that was sent, or to the
+    box skill's SKILL.md, which 05-remote-control.sh installs."""
     path = os.path.normpath(path)
     if not under(path, CLAUDE):
         return False
     rel = path[len(CLAUDE) + 1:]
-    return any(under(n, rel) for n in names)
+    return any(under(n, rel) for n in list(names) + ["skills/cloud-box/SKILL.md"])
 
 
 def on_box(path):
@@ -354,6 +374,8 @@ def references(name, text, names):
     hits = [(m.group(0), m.group(1)) for m in IMPORT.finditer(text)]
     hits += [(m.group(0), m.group(0)) for m in HOMEPATH.finditer(text)]
     for shown_as, path in hits:
+        if PLACEHOLDER.search(HOME_PREFIX.sub("", path)):
+            continue
         target = os.path.normpath(expand(path, base))
         if not landed(target, names):
             yield shown_as, target
@@ -382,9 +404,9 @@ def workspace_refs():
 
 
 def expand(p, base):
-    for prefix in ("~/", "$HOME/", "${HOME}/"):
-        if p.startswith(prefix):
-            return os.path.join(HOME, p[len(prefix):])
+    m = HOME_PREFIX.match(p)
+    if m:
+        return os.path.join(HOME, p[m.end():])
     return p if p.startswith("/") else os.path.join(base, p)
 
 
@@ -392,7 +414,7 @@ def report():
     names = approved()
     users, outside = [], []
     for name, text in staged_texts(names):
-        if "/Users/" in text or HOME + "/" in text:
+        if USERS.search(text):
             users.append(name)
         found, seen = [], set()
         for shown_as, target in references(name, text, names):

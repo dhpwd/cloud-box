@@ -23,7 +23,7 @@ set -euo pipefail
 read_inputs
 require_box_user
 
-command -v claude >/dev/null || die "claude is not on PATH – run 01-base.sh first"
+require_on_path claude "$HOME/.local/bin/claude" "it is installed in ~/.local/bin"
 # Signed out, `claude auth status` exits 1 and prints "loggedIn": false.
 if ! auth=$(claude auth status 2>/dev/null) ||
   [ "$(printf '%s' "$auth" | jq -r '.loggedIn' 2>/dev/null)" != true ]; then
@@ -39,8 +39,8 @@ for r in "${RC_DIRS[@]}"; do
   die "$HOME/Workspace/$r is missing – run $step first"
 done
 
-# The box skill, as the build has it: it replaces one of the same name that
-# push.sh copied from the laptop.
+# The box skill, as the build has it, replacing any skill of that name
+# already there. push.sh leaves a laptop skill of that name out.
 install -D -m 0644 "$CLOUD_BOX_DIR/skills/cloud-box/SKILL.md" "$HOME/.claude/skills/cloud-box/SKILL.md"
 
 conf="$HOME/.config/claude-rc"
