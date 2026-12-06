@@ -154,26 +154,39 @@ stub id 'case $1 in -u) echo "${STUB_UID:-1000}" ;; -un) echo "${STUB_USER:-agen
 stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 stub loginctl 'echo "${STUB_LINGER:-yes}"'
 # A unit started or restarted is active from then on, unless STUB_DOWN is set,
-# or it is a sync whose unit file names a working directory that is missing.
-# A unit reports it became active at STUB_STARTED_AT, or now.
+# $STUB_DIR/stays-down/<unit> exists, or it is a sync whose unit file names a
+# working directory that is missing. A unit reports it became active at
+# STUB_STARTED_AT, or now, and its own name as its main PID. Reading the start
+# time of the unit named in STUB_SHOW_FAILS fails with status 4.
 stub systemctl 'u=${!#}
 case " $* " in
   *" is-active "*) [ -z "${STUB_DOWN:-}" ] && { [ "${STUB_ACTIVE:-no}" = yes ] || [ -e "$STUB_DIR/active/$u" ]; } ;;
   *" start "* | *" restart "*) mkdir -p "$STUB_DIR/active"; rm -f "$STUB_DIR/active/$u"
+    [ ! -e "$STUB_DIR/stays-down/$u" ] || exit 0
     case $u in obsidian-sync@*)
       d=${u#obsidian-sync@}
       if grep -qsx "WorkingDirectory=%h/Workspace/%i" "$HOME/.config/systemd/user/obsidian-sync@.service" && [ ! -d "$HOME/Workspace/${d%.service}" ]; then exit 0; fi ;;
     esac
     touch "$STUB_DIR/active/$u" ;;
-  *" show "*ActiveEnterTimestamp*) echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
-  *" show "*) echo 4242 ;;
+  *" show "*ActiveEnterTimestamp*) [ "$u" != "${STUB_SHOW_FAILS:-}" ] || exit 4; echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
+  *" show "*) echo "$u" ;;
   *list-units*)
     for e in ${STUB_RC_UNITS:-}; do
       case " $* " in *" --all "*) ;; *) [ "${e#*:}" = active ] || continue ;; esac
       echo "${e%%:*} loaded ${e#*:}"
     done ;;
 esac'
-stub ps 'case " $* " in *" -ww "*) printf "%s\n" "${STUB_PS_ARGS:-}" ;; *) printf "%s\n" "${STUB_PS_ARGS:0:40}" ;; esac'
+# A process's arguments are $STUB_DIR/ps/<pid>, or STUB_PS_ARGS.
+stub ps 'f="$STUB_DIR/ps/${!#}"
+case " $* " in
+  *" -ww "*) if [ -f "$f" ]; then cat "$f"; else printf "%s\n" "${STUB_PS_ARGS:-}"; fi ;;
+  *) printf "%s\n" "${STUB_PS_ARGS:0:40}" ;;
+esac'
+# Put first on PATH for a 05-remote-control.sh run that waits for a start,
+# which has no setting to shorten its wait.
+mkdir -p "$T/nosleep"
+STUBS="$T/nosleep" stub sleep
+NO_SLEEP="PATH=$T/nosleep:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin"
 # Real git for everything but pull, which would reach a network or, from an
 # empty .git, a repository above the temporary directory.
 stub git 'case " $* " in
@@ -239,7 +252,7 @@ run() {
 }
 
 fresh_home() {
-  rm -rf "${T:?}/home" "$T/ssh" "$T/claude-registry" "$T/active" "$T/ob"
+  rm -rf "${T:?}/home" "$T/ssh" "$T/claude-registry" "$T/active" "$T/stays-down" "$T/ps" "$T/ob"
   mkdir -p "$T/home"
   : >"$LOG"
 }
@@ -515,6 +528,96 @@ if [[ $out != *"claude-rc@gone is set up but not in RC_REPOS"* ]]; then
   bad "05-remote-control.sh names a server enabled on disk that isn't in RC_REPOS" "$out"
 else
   ok "05-remote-control.sh names a server enabled on disk that isn't in RC_REPOS"
+fi
+
+# Servers for folders not in RC_REPOS, on top of the fixture above. Each
+# <dir> given is a folder in ~/Workspace, and every other is removed.
+rc_strays() {
+  rm -rf "$T/active" "$T/stays-down" "$T/ps"
+  find "$T/home/Workspace" -mindepth 1 -maxdepth 1 ! -name app -exec rm -rf {} +
+  find "$rc" -name '*.json' ! -name app.json -delete
+  : >"$LOG"
+  local d
+  for d; do mkdir -p "$T/home/Workspace/$d"; done
+}
+unit_args() { # unit, the arguments ps prints for its main process
+  mkdir -p "$T/ps"
+  printf '%s\n' "$2" >"$T/ps/$1"
+}
+rc_restart_line="settings changed – restarting its server. Its open sessions stop until each is next opened in the app, and a turn running now is lost"
+unit_calls() { # the start, restart and enable calls whose unit matches the pattern
+  grep -E "^systemctl --user (start|restart|enable) .*@($1)\.service$" "$LOG" || true
+}
+
+rc_strays old same oldj samej
+printf '{ "agent": "reviewer" }\n' | tee "$rc/oldj.json" >"$rc/samej.json"
+# old differs from the wanted line by its capacity only, oldj by its settings
+# file only.
+unit_args claude-rc@old.service "claude remote-control --spawn same-dir --name old"
+unit_args claude-rc@same.service "claude remote-control --spawn same-dir --capacity 4 --name same"
+unit_args claude-rc@oldj.service "claude remote-control --spawn same-dir --capacity 4 --name oldj"
+unit_args claude-rc@samej.service "claude remote-control --spawn same-dir --capacity 4 --name samej --settings $rc/samej.json"
+out=$(rc_unchanged "$NO_SLEEP" RC_CAPACITY=4 STUB_PS_ARGS="claude remote-control --spawn same-dir --capacity 4 --name app --settings $rc/app.json" \
+  STUB_RC_UNITS="claude-rc@old.service:active claude-rc@same.service:active claude-rc@oldj.service:active claude-rc@samej.service:active") && st=0 || st=$?
+name="05-remote-control.sh restarts a running server not in RC_REPOS whose arguments differ, with or without a settings file, and leaves one that matches"
+if [ "$st" -ne 0 ] || [ "$(unit_calls 'old|oldj|same|samej')" != $'systemctl --user restart claude-rc@old.service\nsystemctl --user restart claude-rc@oldj.service' ]; then
+  bad "$name" "$out"$'\n'"$(cat "$LOG")"
+elif [[ $out != *"==> old (not in RC_REPOS): $rc_restart_line"* || $out != *"==> oldj (not in RC_REPOS): $rc_restart_line"* ||
+  $out == *"==> same ("* || $out == *"==> samej ("* ]]; then
+  bad "$name: the restart lines" "$out"
+elif [[ $out != *"claude-rc@same is set up but not in RC_REPOS"* || $out != *"claude-rc@samej is set up but not in RC_REPOS"* ||
+  $out != *"claude-rc@old is set up but not in RC_REPOS"* || $out != *"claude-rc@oldj is set up but not in RC_REPOS"* ]]; then
+  bad "$name: the notes" "$out"
+elif [[ $out != *"(not in RC_REPOS): settings changed"*"Waiting 20s"*"    old: active"* || $out != *"    oldj: active"* ]] || ! grep -qx 'sleep 20' "$LOG"; then
+  bad "$name, before the wait, and checks they stayed up" "$out"$'\n'"$(cat "$LOG")"
+else
+  ok "$name"
+fi
+
+rc_strays nocommit committed matching
+for d in nocommit committed matching; do run git init -q "$T/home/Workspace/$d" >/dev/null 2>&1; done
+run git -C "$T/home/Workspace/committed" -c user.name=t -c user.email=t@t commit -q --allow-empty -m first >/dev/null 2>&1
+unit_args claude-rc@nocommit.service "claude remote-control --spawn same-dir --name nocommit"
+unit_args claude-rc@committed.service "claude remote-control --spawn same-dir --name committed"
+unit_args claude-rc@matching.service "claude remote-control --spawn worktree --name matching"
+out=$(rc_unchanged "$NO_SLEEP" RC_SPAWN=worktree STUB_PS_ARGS="claude remote-control --spawn worktree --name app --settings $rc/app.json" \
+  STUB_RC_UNITS="claude-rc@nocommit.service:active claude-rc@committed.service:active claude-rc@matching.service:active") && st=0 || st=$?
+if [ "$st" -ne 0 ] || [ "$(unit_calls 'nocommit|committed|matching')" != 'systemctl --user restart claude-rc@committed.service' ]; then
+  bad "05-remote-control.sh with RC_SPAWN=worktree restarts no server not in RC_REPOS whose folder has no commit" "$out"$'\n'"$(cat "$LOG")"
+elif [[ $out != *"    note: claude-rc@nocommit keeps its earlier settings until its next start, where it fails: RC_SPAWN=worktree needs a git repository with a commit in ~/Workspace/nocommit. Make a first commit there and run this again, or remove it: systemctl --user disable --now claude-rc@nocommit"* ||
+  $out == *"claude-rc@matching keeps"* || $out == *"claude-rc@committed keeps"* ]]; then
+  bad "05-remote-control.sh with RC_SPAWN=worktree names a server not in RC_REPOS that would fail at its next start, and only that one" "$out"
+else
+  ok "05-remote-control.sh with RC_SPAWN=worktree restarts no server not in RC_REPOS whose folder has no commit, and names it"
+fi
+
+# Each is running but for one condition: idle isn't running, nofolder has no
+# folder, and the rest aren't plain names.
+rc_strays idle x..y a+b
+mkdir -p "$T/active"
+for d in app . x..y a+b nofolder; do touch "$T/active/claude-rc@$d.service"; done
+out=$(rc_unchanged STUB_ACTIVE=no \
+  STUB_RC_UNITS="claude-rc@idle.service:inactive claude-rc@..service:active claude-rc@x..y.service:active claude-rc@a+b.service:active claude-rc@nofolder.service:active") && st=0 || st=$?
+name="05-remote-control.sh restarts no server not in RC_REPOS that isn't running, has no folder or isn't a plain name, and names each"
+if [ "$st" -ne 0 ] || [ -n "$(unit_calls 'idle|\.|x\.\.y|a\+b|nofolder')" ]; then
+  bad "$name" "$out"$'\n'"$(cat "$LOG")"
+elif [[ $out != *"claude-rc@idle is set up"* || $out != *"claude-rc@. is set up"* || $out != *"claude-rc@x..y is set up"* ||
+  $out != *"claude-rc@a+b is set up"* || $out != *"claude-rc@nofolder is set up"* ]]; then
+  bad "$name: the notes" "$out"
+else
+  ok "$name"
+fi
+
+rc_strays old
+mkdir -p "$T/active" "$T/stays-down"
+touch "$T/active/claude-rc@app.service" "$T/active/claude-rc@old.service" "$T/stays-down/claude-rc@old.service"
+unit_args claude-rc@old.service "claude remote-control --spawn same-dir --capacity 4 --name old"
+if out=$(rc_unchanged "$NO_SLEEP" STUB_ACTIVE=no STUB_RC_UNITS="claude-rc@old.service:active" STUB_JOURNAL="Error: Workspace not trusted"); then
+  bad "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down: exited 0" "$out"
+elif [[ $out != *"!! old: not active"* || $out != *"The trust step was missed for old"* || $out != *"    app: active"* ]]; then
+  bad "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause" "$out"
+else
+  ok "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause, and exits 1"
 fi
 
 # ---- 03-repos.sh --clone-only ------------------------------------------------
@@ -836,11 +939,13 @@ if [ "$rc" -ne 0 ] || grep -q 'edited by hand' "$OB_UNIT" || grep -q '^ob sync-s
 else
   ok "obsidian-sync.sh puts back a changed unit file and restarts every unit"
 fi
-if [[ $fixed == *"note: obsidian-sync@team.service is set up but not in VAULTS"*"systemctl --user disable --now obsidian-sync@team.service"* ]] &&
-  ! grep -q 'obsidian-sync@team' "$LOG"; then
-  ok "obsidian-sync.sh names, and leaves alone, a unit for a vault no longer in VAULTS"
+# team's folder and running unit are left from when VAULTS named it, above.
+if [[ $fixed == *"note: obsidian-sync@team.service is set up but not in VAULTS"*"systemctl --user disable --now obsidian-sync@team.service"* &&
+  $fixed == *"==> team (not in VAULTS): (re)starting its sync – it is new, or the client or the unit file changed"* ]] &&
+  [ "$(unit_calls team)" = 'systemctl --user restart obsidian-sync@team.service' ]; then
+  ok "obsidian-sync.sh names a running unit for a vault no longer in VAULTS, and restarts it after a unit-file change"
 else
-  bad "obsidian-sync.sh names, and leaves alone, a unit for a vault no longer in VAULTS" "$fixed"$'\n'"$(cat "$LOG")"
+  bad "obsidian-sync.sh names a running unit for a vault no longer in VAULTS, and restarts it after a unit-file change" "$fixed"$'\n'"$(cat "$LOG")"
 fi
 
 # A box built before the unit named a working directory.
@@ -932,6 +1037,103 @@ if grep -qx 'systemctl --user restart obsidian-sync@.hidden.service' "$LOG"; the
   ok "obsidian-sync.sh restarts a dot-named vault's sync after an install"
 else
   bad "obsidian-sync.sh restarts a dot-named vault's sync after an install" "$out"$'\n'"$(cat "$LOG")"
+fi
+
+# Syncs for folders not in VAULTS, on top of the two vaults' first run. Each
+# <dir> given is a folder in ~/Workspace whose unit is running.
+ob_records="$T/home/.config/obsidian-sync/started"
+ob_strays() {
+  ob_fixture
+  obsync >/dev/null || true
+  local d
+  for d; do
+    mkdir -p "$T/home/Workspace/$d"
+    touch "$T/active/obsidian-sync@$d.service"
+  done
+  : >"$LOG"
+}
+ob_stray_line="==> side (not in VAULTS): (re)starting its sync – "
+
+ob_strays side
+first=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active") && rc=0 || rc=$?
+: >"$LOG"
+again=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active") && rc2=0 || rc2=$?
+name="obsidian-sync.sh restarts a running sync not in VAULTS once it has no record, then leaves it while its record matches and it started after the sign-in"
+if [ "$rc" -ne 0 ] || [[ $first != *"${ob_stray_line}it is new, or the client or the unit file changed"*"==> Waiting 0s"*"    side ($T/home/Workspace/side): active"* ]] ||
+  [ "$(cat "$ob_records/side.started" 2>/dev/null)" != "$OB_PIN" ]; then
+  bad "$name: the first run" "$first"
+elif [ "$rc2" -ne 0 ] || [ -n "$(unit_calls side)" ] || [[ $again == *"==> side"* || $again == *"    side ("* ||
+  $again != *"note: obsidian-sync@side.service is set up but not in VAULTS"* ]]; then
+  bad "$name" "$again"$'\n'"$(cat "$LOG")"
+else
+  ok "$name"
+fi
+
+for when in "a day before" "in the same second as"; do
+  at=$OB_SIGNED_IN_AT
+  [ "$when" != "a day before" ] || at=$((at - 86400))
+  ob_strays side
+  mkdir -p "$ob_records"
+  echo "$OB_PIN" >"$ob_records/side.started"
+  touch -d 2020-01-01 "$ob_records/side.started"
+  out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_STARTED_AT="$at") && rc=0 || rc=$?
+  name="obsidian-sync.sh restarts a running sync not in VAULTS that started $when the latest Obsidian sign-in, and writes its record"
+  if [ "$rc" -ne 0 ] || [ "$(unit_calls side)" != 'systemctl --user restart obsidian-sync@side.service' ] ||
+    [[ $out != *"${ob_stray_line}the owner signed in to Obsidian since it started"* ]]; then
+    bad "$name" "$out"$'\n'"$(cat "$LOG")"
+  elif [ "$(cat "$ob_records/side.started")" != "$OB_PIN" ] || [ "$(stat -c %Y "$ob_records/side.started")" = "$OB_SIGNED_IN_AT" ]; then
+    bad "$name: the record" "$(ls -l --time-style=+%s "$ob_records")"
+  else
+    ok "$name"
+  fi
+done
+
+ob_strays side
+echo "$OB_PIN" >"$ob_records/side.started"
+out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_SHOW_FAILS=obsidian-sync@side.service 2>&1) && rc=0 || rc=$?
+if [ "$rc" -ne 4 ] || [ -n "$(unit_calls side)" ] || [[ $out == *"==> side"* ]]; then
+  bad "obsidian-sync.sh stops, restarting nothing, when it can't read a running sync's start time" "rc=$rc"$'\n'"$out"$'\n'"$(cat "$LOG")"
+else
+  ok "obsidian-sync.sh stops, restarting nothing, when it can't read a running sync's start time"
+fi
+
+ob_strays side other
+for d in side other; do echo "$OB_PIN" >"$ob_records/$d.started"; done
+echo 0.0.0-older >"$T/ob/version"
+out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active obsidian-sync@other.service:active") && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [ "$(unit_calls 'side|other')" != $'systemctl --user restart obsidian-sync@side.service\nsystemctl --user restart obsidian-sync@other.service' ] ||
+  [[ $out != *"${ob_stray_line}it is new, or the client or the unit file changed"* ]]; then
+  bad "obsidian-sync.sh restarts each running sync not in VAULTS after a client install" "$out"$'\n'"$(cat "$LOG")"
+else
+  ok "obsidian-sync.sh restarts each running sync not in VAULTS after a client install"
+fi
+
+# Each would restart, having no record, but for one condition: idle isn't
+# running, nofolder has no folder, and the rest aren't plain names.
+ob_strays x..y a+b
+mkdir -p "$T/home/Workspace/idle"
+touch "$T/active/obsidian-sync@..service" "$T/active/obsidian-sync@nofolder.service"
+out=$(obsync STUB_RC_UNITS="obsidian-sync@idle.service:inactive obsidian-sync@..service:active obsidian-sync@x..y.service:active obsidian-sync@a+b.service:active obsidian-sync@nofolder.service:active") && rc=0 || rc=$?
+name="obsidian-sync.sh restarts no sync not in VAULTS that isn't running, has no folder or isn't a plain name, and names each"
+if [ "$rc" -ne 0 ] || [ -n "$(unit_calls 'idle|\.|x\.\.y|a\+b|nofolder')" ]; then
+  bad "$name" "$out"$'\n'"$(cat "$LOG")"
+elif [[ $out != *"obsidian-sync@idle.service is set up"* || $out != *"obsidian-sync@..service is set up"* || $out != *"obsidian-sync@x..y.service is set up"* ||
+  $out != *"obsidian-sync@a+b.service is set up"* || $out != *"obsidian-sync@nofolder.service is set up"* ]]; then
+  bad "$name: the notes" "$out"
+else
+  ok "$name"
+fi
+
+ob_strays side
+mkdir -p "$T/stays-down"
+touch "$T/stays-down/obsidian-sync@side.service"
+if out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="Failed to authenticate: Vault not found"); then
+  bad "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down: exited 0" "$out"
+elif [[ $out != *"!! side: not active"* || $out != *"   The remote vault linked at $T/home/Workspace/side was deleted or renamed in Obsidian Sync."* ||
+  $out == *"Fix its entry in VAULTS"* || $out != *"    notes ($T/home/Workspace/notes): Personal Notes, active"* ]]; then
+  bad "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down, naming its folder for the vault" "$out"
+else
+  ok "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down, naming its folder for the vault, and exits 1"
 fi
 
 # ---- optional/terminal.sh with vaults ----------------------------------------

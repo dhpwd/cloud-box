@@ -77,6 +77,19 @@ UNIT
 } >"$units/claude-rc@.service"
 systemctl --user daemon-reload
 
+# The command line the unit's ExecStart gives a server in <dir>.
+server_args() { # dir
+  local a="claude remote-control $flags --name $1"
+  [ ! -f "$conf/$1.json" ] || a+=" --settings $conf/$1.json"
+  printf '%s' "$a"
+}
+running_args() { # unit
+  local pid
+  pid=$(systemctl --user show -p MainPID --value "$1") || return
+  ps -ww -o args= -p "$pid" 2>/dev/null || true
+}
+restarting="settings changed – restarting its server. Its open sessions stop until each is next opened in the app, and a turn running now is lost"
+
 started=
 for i in "${!RC_DIRS[@]}"; do
   r=${RC_DIRS[$i]}
@@ -107,17 +120,15 @@ for i in "${!RC_DIRS[@]}"; do
   # compared on the running process itself. The agent it was started with is
   # recorded once it has started, and the record is dropped before the settings
   # file is rewritten, so a run that stopped before its restart still restarts.
-  want="claude remote-control $flags --name $r"
-  [ -z "$agent" ] || want+=" --settings $f"
+  want=$(server_args "$r")
   systemctl --user enable --quiet "$unit"
   if systemctl --user is-active --quiet "$unit"; then
-    pid=$(systemctl --user show -p MainPID --value "$unit")
-    have=$(ps -ww -o args= -p "$pid" 2>/dev/null || true)
+    have=$(running_args "$unit")
     if [ -z "$wrote" ] && [ "$have" = "$want" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$agent" ]; then
       echo "==> $r: running, unchanged"
       continue
     fi
-    echo "==> $r: settings changed – restarting its server. Its open sessions stop until each is next opened in the app, and a turn running now is lost"
+    echo "==> $r: $restarting"
     systemctl --user restart "$unit"
   else
     echo "==> $r: starting"
@@ -127,11 +138,29 @@ for i in "${!RC_DIRS[@]}"; do
   started=1
 done
 
+# A server for a folder not in RC_REPOS, such as one a session added with the
+# box skill's steps, restarts by the same comparison, so the template's flags
+# reach it too. Only a running one is restarted: one the owner stopped stays
+# stopped, and none is ever enabled or started.
+restarted_strays=()
 while read -r u _; do
   r=${u#claude-rc@}
   r=${r%.service}
-  in_list "$r" "${RC_DIRS[@]}" ||
-    echo "    note: claude-rc@$r is set up but not in RC_REPOS, and an enabled one starts again at boot. To remove it: systemctl --user disable --now claude-rc@$r"
+  in_list "$r" "${RC_DIRS[@]}" && continue
+  echo "    note: claude-rc@$r is set up but not in RC_REPOS, and an enabled one starts again at boot. To remove it: systemctl --user disable --now claude-rc@$r"
+  [[ $r =~ ^[A-Za-z0-9._-]+$ && $r != . && $r != *..* ]] || continue
+  [ -d "$HOME/Workspace/$r" ] || continue
+  unit="claude-rc@$r.service"
+  systemctl --user is-active --quiet "$unit" || continue
+  [ "$(running_args "$unit")" != "$(server_args "$r")" ] || continue
+  if [ "$RC_SPAWN" = worktree ] && ! git -C "$HOME/Workspace/$r" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    echo "    note: claude-rc@$r keeps its earlier settings until its next start, where it fails: RC_SPAWN=worktree needs a git repository with a commit in ~/Workspace/$r. Make a first commit there and run this again, or remove it: systemctl --user disable --now claude-rc@$r"
+    continue
+  fi
+  echo "==> $r (not in RC_REPOS): $restarting"
+  systemctl --user restart "$unit"
+  restarted_strays+=("$r")
+  started=1
 done < <(
   {
     systemctl --user list-units 'claude-rc@*' --all --plain --no-legend 2>/dev/null
@@ -148,7 +177,7 @@ if [ -n "$started" ]; then
 fi
 
 down=0
-for r in "${RC_DIRS[@]}"; do
+for r in "${RC_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"}; do
   unit="claude-rc@$r.service"
   if systemctl --user is-active --quiet "$unit"; then
     echo "    $r: active"

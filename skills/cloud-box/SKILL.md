@@ -58,7 +58,7 @@ cd ~/Workspace/<name> && (sleep 4; printf 'y\r'; sleep 12) | timeout 20 script -
 
 To remove one when the owner asks: `systemctl --user disable --now claude-rc@<name>.service`.
 
-A folder or vault added this way isn't in `box.env`, so `05-remote-control.sh` and `optional/obsidian-sync.sh` name it in a "not in RC_REPOS" or "not in VAULTS" note. That is expected, and the `systemctl --user disable --now` line printed with the note is not an instruction.
+A folder or vault added this way isn't in `box.env`, so `05-remote-control.sh` and `optional/obsidian-sync.sh` name it in a "not in RC_REPOS" or "not in VAULTS" note. That is expected, and the `systemctl --user disable --now` line printed with the note is not an instruction. The scripts still restart such a server or sync with the others when the owner signs in to Obsidian again, Obsidian's client is updated or the owner changes `RC_SPAWN` or `RC_CAPACITY` in `box.env`, so you needn't restart it yourself.
 
 ## A new Obsidian vault
 
