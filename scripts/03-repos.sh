@@ -102,11 +102,12 @@ install_node() {
         fi
         if [ ! -f "$inv" ] || { [ "$rc" -ne 0 ] && [ ! "$inv" -nt "$stamp" ]; }; then
           [ "$rc" -ne 0 ] || skipped="unknown, as $why: run ${run[*]} ignored-builds in the repo"
-        elif ! skipped=$(jq -er 'select(type == "object") | if has("ignoredBuilds") then .ignoredBuilds else [] end |
+        elif ! skipped=$(jq -ers 'select(length == 1) | .[0] | select(type == "object") | if has("ignoredBuilds") then .ignoredBuilds else [] end |
             select(type == "array") | join(", ")' "$inv" 2>/dev/null); then
-          # Read only what pnpm writes: JSON as above, or YAML with a
-          # layoutVersion line whose ignoredBuilds is a block list, [] or
-          # absent. Anything else, an unreadable file included, is unknown.
+          # Read only what pnpm writes: one JSON object whose ignoredBuilds,
+          # where present, is a list, or YAML with a layoutVersion line whose
+          # ignoredBuilds is a block list, [] or absent. Anything else, an
+          # unreadable file included, is unknown.
           if ! grep -q '^layoutVersion:' "$inv" || grep -Eq '^ignoredBuilds:[[:space:]]*[^[:space:][]' "$inv" ||
             { grep -Eq '^ignoredBuilds:[[:space:]]*\[' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; } ||
             ! skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g') ||

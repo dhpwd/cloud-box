@@ -1073,10 +1073,10 @@ else
   ok "03-repos.sh reads the inventory in an absolute modules folder"
 fi
 # Inventories pnpm doesn't write: empty, a YAML flow list on the line after the
-# key, a YAML block scalar, JSON that isn't an object or whose ignoredBuilds
+# key, a YAML block scalar, JSON that isn't one object or whose ignoredBuilds
 # isn't a list, one cut off part-way (neither JSON nor pnpm's YAML), and one
 # the box user can't read.
-for inv in empty next-line block-scalar null not-a-list cut-off unreadable; do
+for inv in empty next-line block-scalar null not-a-list object-value two-values cut-off unreadable; do
   repo_fixture app pnpm-lock.yaml
   mkdir -p "$T/home/Workspace/app/node_modules"
   f="$T/home/Workspace/app/node_modules/.modules.yaml"
@@ -1086,6 +1086,8 @@ for inv in empty next-line block-scalar null not-a-list cut-off unreadable; do
     block-scalar) printf 'layoutVersion: 5\nignoredBuilds: |\n  - sharp\n' >"$f" ;;
     null) echo null >"$f" ;;
     not-a-list) echo '{"ignoredBuilds": false}' >"$f" ;;
+    object-value) echo '{"ignoredBuilds": {}}' >"$f" ;;
+    two-values) printf '{}\n["sharp@0.33.0"]\n' >"$f" ;;
     cut-off) printf '{"ignoredBuilds": ["sharp@0.33.0"' >"$f" ;;
     unreadable) echo '{}' >"$f" && chmod 000 "$f" ;;
   esac
@@ -1465,18 +1467,20 @@ fi
 
 # Placeholders from docs name no file, so neither list asks for them to be fixed.
 push_fixture
-# The box skill's path loads there too, as 05-remote-control.sh installs it.
+# The box skill's SKILL.md loads there too, as 05-remote-control.sh installs it,
+# but nothing else under its folder.
 cat >"$T/home/.claude/skills/good/paths.md" <<'MD'
 See ~/Workspace/<repo>/x.md, ~/.claude/skills/<name>/SKILL.md, ${HOME}/{a,b}, ~/$VAR/x,
 /Users/<you>/ and /Users/{you}/, and CFG=${CFG:-~/.config/tool/cfg}, the box skill at
-~/.claude/skills/cloud-box/SKILL.md, $HOME/.wacli/db and ~/.codex/config.toml
+~/.claude/skills/cloud-box/SKILL.md (not ~/.claude/skills/cloud-box/helper.sh),
+$HOME/.wacli/db and ~/.codex/config.toml
 MD
 echo "Or $T/home/<name>/x.md" >>"$T/home/.claude/skills/good/paths.md"
 echo "Notes in /Users/someone/notes.md" >"$T/home/.claude/skills/good/mac.md"
 echo 'afplay /Users/$USER/sounds/ding.aiff' >"$T/home/.claude/skills/good/hook.sh"
 out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
 users=$(sed -n '/^Mention \/Users\//,/^$/p' <<<"$out")
-if [ "$(grep '^  skills/good/paths.md: ' <<<"$out")" != "  skills/good/paths.md: ~/.config/tool/cfg, \$HOME/.wacli/db, ~/.codex/config.toml" ]; then
+if [ "$(grep '^  skills/good/paths.md: ' <<<"$out")" != "  skills/good/paths.md: ~/.config/tool/cfg, ~/.claude/skills/cloud-box/helper.sh, \$HOME/.wacli/db, ~/.codex/config.toml" ]; then
   bad "push.sh lists a real path a copied file names, and no placeholder" "$out"
 elif grep -qx '  skills/good/paths.md' <<<"$users" || ! grep -qx '  skills/good/mac.md' <<<"$users" ||
   ! grep -qx '  skills/good/hook.sh' <<<"$users"; then

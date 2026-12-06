@@ -355,12 +355,12 @@ USERS = re.compile(r"(?:/Users/|%s/)(?![<{])" % re.escape(HOME))
 
 def landed(path, names):
     """True if a laptop path resolves to something that was sent, or to the
-    box skill, which 05-remote-control.sh installs."""
+    box skill's SKILL.md, which 05-remote-control.sh installs."""
     path = os.path.normpath(path)
     if not under(path, CLAUDE):
         return False
     rel = path[len(CLAUDE) + 1:]
-    return under(rel, "skills/cloud-box") or any(under(n, rel) for n in names)
+    return any(under(n, rel) for n in list(names) + ["skills/cloud-box/SKILL.md"])
 
 
 def on_box(path):
