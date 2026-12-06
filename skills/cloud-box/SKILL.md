@@ -19,7 +19,7 @@ Read these before giving the owner any command, and write every command with the
 - You run as `<box user>`, an account with no password and no `sudo`, on purpose: no session can give itself admin rights. Don't look for a way round it: ask the owner (below)
 - Work lives in `~/Workspace/<dir>`: repos cloned from GitHub, and Obsidian vaults kept in two-way sync with the owner's Obsidian Sync
 - Each repo or vault has a Remote Control server, the systemd user unit `claude-rc@<dir>`, which is how the owner starts and continues sessions from the Claude apps. Each vault also has `obsidian-sync@<dir>`
-- The build's checkout, with its scripts and their settings file `box.env`, is `/opt/cloud-box` unless the owner put it elsewhere. Root owns it: you can read it but not change it
+- The build's checkout, with its scripts and their settings file `box.env`, is `/opt/cloud-box` unless the owner put it elsewhere, in which case use that path wherever the steps below say `/opt/cloud-box`. Root owns it: you can read it but not change it
 
 ## Without root
 
@@ -27,7 +27,7 @@ Read these before giving the owner any command, and write every command with the
 - Install a repo's dependencies with the manager version its `package.json` pins in `packageManager`, as `03-repos.sh` does (`npx --yes pnpm@<version> ...`). npm, and pnpm before 10, run dependencies' install scripts as they install, so only report them: npm's "not yet covered by allowScripts" warning names scripts it has already run. pnpm 10 or later and bun skip them. Name the skipped packages to the owner, as `03-repos.sh` lists them under "Needs the owner", and approve only the ones the owner agrees to, never all of them:
   - bun: `bun pm trust <pkg> ...`
   - pnpm 11 or later: `pnpm approve-builds <pkg> ...`, then `pnpm install --frozen-lockfile`
-  - pnpm 10, whose `approve-builds` takes no package names: the owner runs `pnpm approve-builds` in the repo in their own box-user session (as under "What needs the owner", with `ssh <box user>@<box name>`, then `cd ~/Workspace/<dir>`) and selects only the packages they agreed to. Then run `pnpm install --frozen-lockfile`
+  - pnpm 10, whose `approve-builds` takes no package names: the owner runs `cd ~/Workspace/<dir>`, then `pnpm approve-builds`, in their own box-user session and selects only the packages they agreed to. Then run `pnpm install --frozen-lockfile`
 
   Leave the record of approvals to the approve command: never edit `allowBuilds`, `onlyBuiltDependencies`, `trustedDependencies` or similar yourself
 
@@ -48,7 +48,7 @@ A new folder, or a GitHub repo cloned here, gets its own Remote Control server w
 
 1. Create it: `gh repo clone <owner/repo> ~/Workspace/<name>`, or for a new project `mkdir ~/Workspace/<name>`, `git init` there and, if the owner wants it on GitHub, `gh repo create <name> --private --source . --push`
 2. If `<spawn mode>` is `worktree`, every session gets its own git worktree, so the folder needs to be a git repository with at least one commit: `git -C ~/Workspace/<name> rev-parse --verify -q HEAD` prints one. If it doesn't, tell the owner the folder can't have a server until it does, and stop here rather than start a server that will fail
-3. Trust it once for Remote Control. It should print "Ready":
+3. Trust it once for Remote Control. It should print "Ready". If it doesn't, stop and tell the owner what it printed:
 
 ```bash
 cd ~/Workspace/<name> && (sleep 4; printf 'y\r'; sleep 12) | timeout 20 script -qec "claude remote-control --no-create-session-in-dir --spawn <spawn mode> --name <name>" /dev/null
@@ -68,7 +68,7 @@ If `~/.config/systemd/user/obsidian-sync@.service` is missing or `command -v ob`
 
 1. The owner creates the vault in Obsidian Sync on their laptop (Obsidian → Settings → Sync → create a new remote vault) and tells you its exact name
 2. `ob sync-list-remote` lists the account's remote vaults with their IDs
-3. Ask the owner whether the vault uses end-to-end encryption. If it does, the owner runs the line below in their own box-user session (as under "What needs the owner", with `ssh <box user>@<box name>`) and types the encryption password when it asks. If it doesn't, run it yourself:
+3. Ask the owner whether the vault uses end-to-end encryption. If it does, the owner runs the line below in their own box-user session and types the encryption password when it asks. If it doesn't, run it yourself:
 
 ```bash
 ob sync-setup --vault "<ID>" --path ~/Workspace/<dir> --device-name "Cloud box"
@@ -76,7 +76,7 @@ ob sync-setup --vault "<ID>" --path ~/Workspace/<dir> --device-name "Cloud box"
 
 4. Start its sync: `systemctl --user enable --now obsidian-sync@<dir>`
 5. Give it a Remote Control server with steps 2 to 4 of "A new project in the Claude apps"
-6. Obsidian Sync doesn't carry `.claude`. If the owner keeps one in the vault on their laptop, give them the copy line to run there: `scp -r "<vault on the laptop>/.claude" <box user>@<box name>:Workspace/<dir>/`
+6. Obsidian Sync doesn't carry `.claude`. If the owner keeps one in the vault on their laptop, they run `find "<vault on the laptop>/.claude" \( -type l -o -type f -links +1 \)` there first, and only if it prints nothing, the copy line: `scp -r "<vault on the laptop>/.claude" <box user>@<box name>:Workspace/<dir>/`. `scp -r` follows links, which can lead to files such as a sign-in
 
 ### The first vault
 
@@ -103,6 +103,8 @@ Anything that needs root: `apt` packages, files under `/etc`, `/opt/cloud-box/bo
 2. `ssh root@<box name>` and Enter. Tailscale may open a browser page to approve. If `<box name>` isn't found, use the server's name from the Tailscale app's machine list
 3. Paste your one command, Enter, and send you what it printed
 4. `exit`
+
+A step for the owner's own box-user session, such as one that asks for a password only they type, runs the same way with `ssh <box user>@<box name>` at step 2.
 
 If the server can't be reached at all, the owner signs in as root in the provider's web console (on Netcup: Server Control Panel → their server → Screen).
 

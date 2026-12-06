@@ -433,22 +433,22 @@ mkdir -p "$T/home/Workspace/app" "$rc"
 printf '{ "agent": "writer" }\n' >"$rc/app.json"
 echo writer >"$rc/app.started-agent"
 touch -d '2020-01-01' "$rc/app.json"
-out=$(run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes \
-  STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
-  bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+# A server already running as wanted, so no run waits for a start. NAME=value
+# arguments add to the fixture.
+rc_unchanged() {
+  run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes \
+    STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
+    "$@" bash "$REPO/scripts/05-remote-control.sh" 2>&1
+}
+out=$(rc_unchanged) || true
 if [[ $out != *"app: running, unchanged"* ]] || grep -q 'restart' "$LOG" || [ "$(stat -c %Y "$rc/app.json")" != "$(date -d 2020-01-01 +%s)" ]; then
   bad "05-remote-control.sh leaves an unchanged server and its settings file alone" "$out"
 else
   ok "05-remote-control.sh leaves an unchanged server and its settings file alone"
 fi
-# The box skill, on the same running, unchanged server, so no run waits for a
-# start. Every run rewrites the unit file, so a second run is checked by content.
+# The box skill. Every run rewrites the unit file, so a second run is checked
+# by content.
 skill="$T/home/.claude/skills/cloud-box/SKILL.md"
-rc_unchanged() {
-  run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes \
-    STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
-    bash "$REPO/scripts/05-remote-control.sh" 2>&1
-}
 home_snapshot() {
   (cd "$T/home" && find . -printf '%y %m %p %l\n' | sort && find . -type f -exec sha256sum {} + | sort)
 }
@@ -472,9 +472,7 @@ if ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill" || [ "$(home_snapshot)" !
 else
   ok "05-remote-control.sh run again leaves the box skill as it is and changes nothing else"
 fi
-out=$(run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes STUB_RC_UNITS="claude-rc@old.service:inactive" \
-  STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
-  bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+out=$(rc_unchanged STUB_RC_UNITS="claude-rc@old.service:inactive") || true
 if [[ $out != *"claude-rc@old is set up but not in RC_REPOS"* ]]; then
   bad "05-remote-control.sh names a stopped server that isn't in RC_REPOS" "$out"
 else
@@ -482,9 +480,7 @@ else
 fi
 mkdir -p "$T/home/.config/systemd/user/default.target.wants"
 ln -sfn /dev/null "$T/home/.config/systemd/user/default.target.wants/claude-rc@gone.service"
-out=$(run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes \
-  STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
-  bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+out=$(rc_unchanged) || true
 rm -f "$T/home/.config/systemd/user/default.target.wants/claude-rc@gone.service"
 if [[ $out != *"claude-rc@gone is set up but not in RC_REPOS"* ]]; then
   bad "05-remote-control.sh names a server enabled on disk that isn't in RC_REPOS" "$out"
