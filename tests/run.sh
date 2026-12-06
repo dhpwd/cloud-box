@@ -1,0 +1,1400 @@
+#!/usr/bin/env bash
+# Tests for the scripts' checks, the laptop script's selection and the key and
+# lockdown handling. Needs no root and no network, and is safe on a live box:
+# every script runs under env -i with HOME and TMPDIR in a temporary directory,
+# no session sockets, and a stub directory first on PATH that holds every
+# command a script under test could use to change a host. The temporary
+# directory is removed at the end.
+#
+#   tests/run.sh
+
+# Stub bodies and bash -c scripts are single-quoted on purpose: they expand
+# when they run, not here.
+# shellcheck disable=SC2016
+set -euo pipefail
+trap 'echo "tests/run.sh stopped at line $LINENO" >&2' ERR
+
+REPO=$(cd "$(dirname "$0")/.." && pwd -P)
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+STUBS="$T/stubs"
+LOG="$T/calls.log"
+mkdir -p "$STUBS" "$T/tmp" "$T/keys" "$T/sshd/d"
+
+pass=0
+fail=0
+ok() {
+  pass=$((pass + 1))
+  echo "ok   $1"
+}
+bad() {
+  fail=$((fail + 1))
+  echo "FAIL $1"
+  [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/     | /'
+}
+
+# ---- stubs -------------------------------------------------------------------
+
+stub() {
+  printf '#!/bin/bash\necho "%s $*" >>"$STUB_LOG"\n%s\n' "$1" "${2:-exit 0}" >"$STUBS/$1"
+  chmod +x "$STUBS/$1"
+}
+
+for c in apt apt-get pre-commit journalctl scp logger hostnamectl; do stub "$c"; done
+stub npm 'case "$1 $2" in "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;; esac'
+stub pnpm 'm=$(sed -n "s/^modules-dir=//p" .npmrc 2>/dev/null)
+if [ "$1 $2 $3" = "config get modules-dir" ]; then echo "${m:-undefined}"; exit 0; fi
+[ "$1" = install ] || exit 0
+[ -z "${STUB_PNPM_FAIL:-}" ] || exit 1
+[ -z "${STUB_PNPM_NOOP:-}" ] || { echo "Already up to date"; exit 0; }
+[ -z "${STUB_PNPM_IGNORED_AGAIN:-}" ] || { echo "Error: ERR_PNPM_IGNORED_BUILDS"; exit 1; }
+m=${m:-node_modules}
+mkdir -p "$m"
+if [ -n "${STUB_PNPM_YAML:-}" ]; then
+  printf "layoutVersion: 5\nignoredBuilds:\n  - %s\nincluded:\n  dependencies: true\n" "$STUB_PNPM_YAML" >"$m/.modules.yaml"
+  exit 0
+fi
+if [ -n "${STUB_PNPM_YAML_FLOW:-}" ]; then
+  printf "layoutVersion: 5\nignoredBuilds: [%s]\n" "$STUB_PNPM_YAML_FLOW" >"$m/.modules.yaml"
+  exit 0
+fi
+if [ -n "${STUB_PNPM_IGNORED:-}" ]; then
+  jq -n --arg s "$STUB_PNPM_IGNORED" "{ignoredBuilds: (\$s | split(\" \"))}" >"$m/.modules.yaml"
+  if [ -n "${STUB_PNPM_HOOKFAIL:-}" ]; then echo " ELIFECYCLE  Command failed: postinstall"; exit 1; fi
+  echo "Error: ERR_PNPM_IGNORED_BUILDS"
+  echo "  ╰─▶ Ignored build scripts: $STUB_PNPM_IGNORED"
+  exit 1
+fi
+echo "{}" >"$m/.modules.yaml"'
+stub bun 'case "$1 $2" in
+  "pm untrusted") printf "%s\n" "${STUB_BUN_UNTRUSTED:-}" ;;
+  "install --frozen-lockfile") exit "${STUB_BUN_INSTALL:-0}" ;;
+esac'
+stub npx 'case "$*" in
+  *pnpm@*" install "* | *pnpm@*" config get "*) shift 2; exec pnpm "$@" ;;
+  *bun@*" pm untrusted"*) printf "%s\n" "${STUB_BUN_UNTRUSTED:-}"; exit 0 ;;
+esac
+exit "${STUB_NPX_INSTALL:-0}"'
+printf '#!/bin/bash\n[ "$*" != "-w 60 8" ] || touch "$STUB_DIR/keys-lock-tried"\nexec /usr/bin/flock "$@"\n' >"$STUBS/flock"
+chmod +x "$STUBS/flock"
+stub ufw 'case "$1 $2" in "--force reset")
+  if [ -n "${STUB_UFW_SLOW:-}" ]; then (sleep 3; echo "ufw helper wrote rules late" >>"$STUB_LOG") & wait; fi ;;
+  "--force disable") exit "${STUB_UFW_DISABLE:-0}" ;;
+esac'
+for c in sudo dpkg adduser useradd usermod gpasswd passwd locale-gen update-locale getent; do
+  stub "$c" 'echo "stub: $0 must not run in tests" >&2; exit 1'
+done
+stub uv 'case $1 in tool) exit 0 ;; esac'
+# Serves laptop/push.sh from the commit a raw.githubusercontent.com URL names,
+# as GitHub would, and refuses anything else. With STUB_CURL_FAIL it writes the
+# file and then fails, as a transfer cut off part-way can.
+stub curl 'out=; url=
+while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac; done
+case $url in
+  https://raw.githubusercontent.com/*/laptop/push.sh) sha=${url%/laptop/push.sh}; git -C "$STUB_REPO" show "${sha##*/}:laptop/push.sh" >"$out" ;;
+  *) echo "stub: unexpected curl $url" >&2; exit 1 ;;
+esac
+[ -z "${STUB_CURL_FAIL:-}" ] || exit 22'
+stub nft 'echo "table inet filter { chain input { policy drop; } }"'
+stub iptables 'echo "-P INPUT DROP"'
+stub ip6tables 'echo "-P INPUT DROP"'
+stub id 'case $1 in -u) echo "${STUB_UID:-1000}" ;; -un) echo "${STUB_USER:-agent}" ;; *) exec /usr/bin/id "$@" ;; esac'
+stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
+stub loginctl 'echo "${STUB_LINGER:-yes}"'
+stub systemctl 'case $* in
+  *is-active*) [ "${STUB_ACTIVE:-no}" = yes ] ;;
+  *show*) echo 4242 ;;
+  *list-units*)
+    for e in ${STUB_RC_UNITS:-}; do
+      case " $* " in *" --all "*) ;; *) [ "${e#*:}" = active ] || continue ;; esac
+      echo "${e%%:*} loaded ${e#*:}"
+    done ;;
+esac'
+stub ps 'case " $* " in *" -ww "*) printf "%s\n" "${STUB_PS_ARGS:-}" ;; *) printf "%s\n" "${STUB_PS_ARGS:0:40}" ;; esac'
+# Real git for everything but pull, which would reach a network or, from an
+# empty .git, a repository above the temporary directory.
+stub git 'case " $* " in
+  *" pull "*) exit "${STUB_GIT_PULL:-0}" ;;
+  *" remote get-url origin "*) echo "${STUB_ORIGIN:-https://github.com/example-org/cloud-box.git}"; exit 0 ;;
+  *" status --porcelain "*) exit 0 ;;
+  *" hash-object --no-filters laptop/push.sh "*) echo "${STUB_PUSH_DIFF:+changed-}blob"; exit 0 ;;
+  *" rev-parse "*":laptop/push.sh "*) echo blob; exit 0 ;;
+esac
+exec /usr/bin/git "$@"'
+stub tailscale 'case $1 in ip) echo 100.64.0.1 ;; status) echo "{\"Self\":{\"DNSName\":\"box.example.ts.net.\"}}" ;; esac'
+stub sshd 'case $1 in -T) printf "passwordauthentication %s\nkbdinteractiveauthentication no\npermitrootlogin %s\nlistenaddress 100.64.0.1:22\nallowusers agent\n" "${STUB_SSHD_PASSWORD:-no}" "${STUB_SSHD_ROOT:-no}" ;; esac'
+stub gh 'case "$1 $2" in
+  "auth status") [ "${STUB_GH_AUTH:-in}" = in ] ;;
+  "repo clone") mkdir -p "$4/.git" && touch "$4/package-lock.json" "$4/uv.lock" ;;
+esac'
+# Records each call: its arguments in <n>.args and its standard input in <n>.in.
+stub ssh 'd="$STUB_DIR/ssh"; mkdir -p "$d"; n=$(ls "$d" | wc -l); printf "%s\n" "$*" >"$d/$n.args"; cat >"$d/$n.in"
+case $* in *"${STUB_SSH_FAIL:-no call matches this}"*) exit 1 ;; esac
+case $* in *IFS*read*) printf "%s\n" "${STUB_BOX_PRESENT:-}" | grep -Fx -f "$d/$n.in" || true ;; esac'
+# Keeps registrations as files, one per server, and lists them the way the real
+# `claude mcp list` does: with each server's URL or full command line.
+stub claude 'reg="$STUB_DIR/claude-registry"; mkdir -p "$reg"
+case "$1 $2" in
+  "auth status")
+    if [ "${STUB_CLAUDE_AUTH:-in}" = in ]; then echo "{\"loggedIn\": true}"; else echo "{\"loggedIn\": false}"; exit 1; fi ;;
+  "mcp get") [ -f "$reg/$3" ] ;;
+  "mcp add-json") [ ! -f "$reg/$5" ] || exit 1; cat >"$reg/$5" ;;
+  "mcp remove") rm -f "$reg/$5" ;;
+  "mcp list")
+    [ -z "${STUB_MCP_LIST_FAIL:-}" ] || exit 1
+    echo "Checking MCP server health..."
+    for f in "$reg"/*; do
+      [ -f "$f" ] || continue
+      echo "$(basename "$f"): $(jq -r "if .url then .url else ([.command] + (.args // []) + ((.env // {}) | [.[]])) | join(\" \") end" "$f") - ✔ Connected"
+    done
+    echo "claude.ai Example: https://claude.ai/mcp?token=CLAUDEAIKEY444 - ! Needs authentication"
+    echo "claude.ai Broken: https://claude.ai/b - ✘ Failed to connect: https://claude.ai/b?token=DIAGKEY666" ;;
+esac'
+
+# ---- fixtures ----------------------------------------------------------------
+
+ssh-keygen -q -t ed25519 -N '' -C operator@test -f "$T/keys/operator"
+ssh-keygen -q -t ed25519 -N '' -C someone-else -f "$T/keys/other"
+OPKEY=$(cat "$T/keys/operator.pub")
+OTHERKEY=$(cat "$T/keys/other.pub")
+OTHER_FP=$(ssh-keygen -l -f "$T/keys/other.pub" | awk '{ print $2 }')
+OP_FP=$(ssh-keygen -l -f "$T/keys/operator.pub" | awk '{ print $2 }')
+OP_BLOB=$(awk '{ print $2 }' <<<"$OPKEY")
+OTHER_BLOB=$(awk '{ print $2 }' <<<"$OTHERKEY")
+
+# Runs a script with nothing from this shell's environment but what is listed,
+# plus any NAME=value arguments given before the script.
+run() {
+  env -i HOME="$T/home" TMPDIR="$T/tmp" LANG=C.UTF-8 PATH="$STUBS:/usr/bin:/bin:/usr/sbin:/sbin" \
+    STUB_LOG="$LOG" STUB_DIR="$T" STUB_REPO="$REPO" BOX_ENV_FILE="$T/no-box.env" \
+    CLOUD_BOX_STATE_DIR="$T/state" CLOUD_BOX_RUN_DIR="$T/run" \
+    SSHD_CONFIG="$T/sshd/sshd_config" SSHD_CONFIG_D="$T/sshd/d" \
+    ROOT_AUTHORIZED_KEYS="$T/keys/root_ak" USER_AUTHORIZED_KEYS="$T/keys/user_ak" \
+    CLOUD_BOX_TRUSTED_DIR="$(dirname "$REPO")" \
+    BOX_USER=agent OPERATOR_PUBKEY="$OPKEY" REPOS="app=example-org/app api=example-org/api-server" \
+    "$@"
+}
+
+fresh_home() {
+  rm -rf "${T:?}/home" "$T/ssh" "$T/claude-registry"
+  mkdir -p "$T/home"
+  : >"$LOG"
+}
+
+# Paths outside the temporary directory that a script under test would write if
+# its isolation failed.
+REAL_HOME=$HOME
+watched() {
+  for p in "$REAL_HOME/.config/systemd/user/claude-rc@.service" /etc/cloud-box /run/cloud-box \
+    /etc/ssh/sshd_config.d/00-cloud-box-key-only.conf; do
+    if [ -e "$p" ]; then printf '%s %s\n' "$p" "$(sha256sum "$p" 2>/dev/null | cut -c1-16 || echo dir)"; else echo "$p absent"; fi
+  done
+}
+BEFORE=$(watched)
+
+# ---- inputs ------------------------------------------------------------------
+
+expect_refusal() { # name, expected text, then NAME=value overrides and the script
+  local name=$1 want=$2 out
+  shift 2
+  fresh_home
+  if out=$(run "$@" 2>&1); then
+    bad "$name: exited 0" "$out"
+  elif [[ $out != *"$want"* ]]; then
+    bad "$name: no '$want' in the output" "$out"
+  else
+    ok "$name"
+  fi
+}
+
+for s in scripts/01-base.sh scripts/02-tailscale-lockdown.sh scripts/03-repos.sh scripts/04-connectors.sh \
+  scripts/05-remote-control.sh scripts/06-handover.sh optional/terminal.sh optional/playwright-mcp.sh; do
+  expect_refusal "missing BOX_USER stops $s" "BOX_USER is missing" BOX_USER= bash "$REPO/$s"
+done
+expect_refusal "missing OPERATOR_PUBKEY is named" "OPERATOR_PUBKEY is missing" OPERATOR_PUBKEY= bash "$REPO/scripts/03-repos.sh"
+expect_refusal "missing REPOS is named" "REPOS is missing" REPOS= bash "$REPO/scripts/03-repos.sh"
+expect_refusal "the example's placeholder key is refused" "OPERATOR_PUBKEY is not a valid SSH public key" \
+  OPERATOR_PUBKEY="ssh-ed25519 <the builder's public key> <comment>" bash "$REPO/scripts/01-base.sh"
+expect_refusal "BOX_USER=root is refused" "BOX_USER=root" BOX_USER=root bash "$REPO/scripts/01-base.sh"
+expect_refusal "an empty local directory is refused" "the local directory is empty" REPOS="=org/app" bash "$REPO/scripts/03-repos.sh"
+expect_refusal "a '.' local directory is refused" "the local directory is '.'" REPOS=".=org/app" bash "$REPO/scripts/03-repos.sh"
+expect_refusal "a repeated local directory is refused" "the local directory 'app' is repeated" REPOS="app=org/app app=org/other" bash "$REPO/scripts/03-repos.sh"
+expect_refusal "an absolute local directory is refused" "is an absolute path" REPOS="/srv/app=org/app" bash "$REPO/scripts/03-repos.sh"
+expect_refusal "a local directory with '/' is refused" "contains '/'" REPOS="a/b=org/app" bash "$REPO/scripts/03-repos.sh"
+expect_refusal "a local directory with '..' is refused" "contains '..'" REPOS="..=org/app" bash "$REPO/scripts/03-repos.sh"
+expect_refusal "a BOX_HOSTNAME that isn't a hostname is refused" "BOX_HOSTNAME=Box_1: use lower-case letters" \
+  BOX_HOSTNAME=Box_1 bash "$REPO/scripts/03-repos.sh"
+
+# The hostname and automatic reboots, which 01-base.sh sets through lib.sh.
+fresh_home
+printf '127.0.0.1\tlocalhost\n127.0.1.1\tv2202511123456789.example.net v2202511123456789\n::1\tlocalhost\n' >"$T/hosts"
+: >"$LOG"
+run HOSTS_FILE="$T/hosts" bash -c '. "$1" && read_inputs && set_box_hostname && set_box_hostname' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if [ "$(grep -c '^127\.0\.1\.1' "$T/hosts")" != 1 ] || ! grep -qx $'127.0.1.1\tcloud-box' "$T/hosts" ||
+  ! grep -qx $'127.0.0.1\tlocalhost' "$T/hosts" || ! grep -q '^hostnamectl set-hostname cloud-box$' "$LOG"; then
+  bad "base sets the hostname to cloud-box and maps it in /etc/hosts once" "$(cat "$T/hosts" "$LOG")"
+else
+  ok "base sets the hostname to cloud-box and maps it in /etc/hosts once"
+fi
+run HOSTS_FILE="$T/hosts" BOX_HOSTNAME=box-1 bash -c '. "$1" && read_inputs && set_box_hostname' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if ! grep -qx $'127.0.1.1\tbox-1' "$T/hosts" || grep -q 'cloud-box' "$T/hosts"; then
+  bad "base sets the hostname BOX_HOSTNAME names" "$(cat "$T/hosts")"
+else
+  ok "base sets the hostname BOX_HOSTNAME names"
+fi
+mkdir -p "$T/apt"
+run APT_CONF_D="$T/apt" bash -c '. "$1" && read_inputs && write_auto_reboot && write_auto_reboot' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if [ "$(cat "$T/apt/52cloud-box-reboot" 2>/dev/null)" != $'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-Time "04:00";' ]; then
+  bad "base turns on automatic reboots at 04:00 for security updates" "$(cat "$T/apt/52cloud-box-reboot" 2>&1)"
+else
+  ok "base turns on automatic reboots at 04:00 for security updates"
+fi
+rm -rf "$T/apt" "$T/hosts"
+# 01-base.sh runs only on a real host, so its calls are checked as text.
+if ! grep -qx 'set_box_hostname' "$REPO/scripts/01-base.sh" || ! grep -qx 'write_auto_reboot' "$REPO/scripts/01-base.sh"; then
+  bad "01-base.sh sets the hostname and turns on automatic reboots" "$(grep -n 'set_box_hostname\|write_auto_reboot' "$REPO/scripts/01-base.sh")"
+else
+  ok "01-base.sh sets the hostname and turns on automatic reboots"
+fi
+
+expect_refusal "an RC_REPOS entry missing from REPOS is refused" "'web' is not a local directory in REPOS" \
+  RC_REPOS="app web" bash "$REPO/scripts/05-remote-control.sh"
+
+fresh_home
+printf 'BOX_USER=from-file\nREPOS="app=org/app"\n' >"$T/box.env"
+out=$(run BOX_ENV_FILE="$T/box.env" bash -c 'unset BOX_USER REPOS; . "$1" && read_inputs && echo "$BOX_USER ${REPO_DIRS[*]}"' _ "$REPO/scripts/lib.sh" 2>&1 || true)
+if [ "$out" = "from-file app" ]; then ok "box.env is read"; else bad "box.env is read" "$out"; fi
+out=$(run BOX_ENV_FILE="$T/box.env" bash -c '. "$1" && read_inputs && echo "$BOX_USER"' _ "$REPO/scripts/lib.sh" 2>&1 || true)
+if [ "$out" = agent ]; then
+  ok "an environment variable wins over box.env"
+else
+  bad "an environment variable wins over box.env" "$out"
+fi
+printf 'RC_CAPACITY=3\n' >"$T/box.env"
+out=$(run BOX_ENV_FILE="$T/box.env" RC_CAPACITY= bash -c '. "$1" && read_inputs && echo "[$RC_CAPACITY]"' _ "$REPO/scripts/lib.sh" 2>&1 || true)
+if [ "$out" = "[]" ]; then
+  ok "an empty environment variable wins over box.env"
+else
+  bad "an empty environment variable wins over box.env" "$out"
+fi
+
+# ---- the stops at an owner's sign-in -----------------------------------------
+
+fresh_home
+if out=$(run STUB_GH_AUTH=out bash "$REPO/scripts/03-repos.sh" 2>&1); then
+  bad "03-repos.sh stops when GitHub is signed out: exited 0" "$out"
+elif [[ $out != *"gh auth login --hostname github.com --git-protocol https --web"* ]]; then
+  bad "03-repos.sh stops when GitHub is signed out: owner's step not named" "$out"
+elif [ -e "$T/home/Workspace" ] || grep -q 'gh auth setup-git' "$LOG"; then
+  bad "03-repos.sh stops when GitHub is signed out: wrote or configured before stopping" "$(cat "$LOG")"
+else
+  ok "03-repos.sh stops when GitHub is signed out, naming the owner's step"
+fi
+
+fresh_home
+# The repos exist, so the sign-in check is the only thing left to stop it.
+mkdir -p "$T/home/Workspace/app" "$T/home/Workspace/api"
+if out=$(run STUB_CLAUDE_AUTH=out bash "$REPO/scripts/05-remote-control.sh" 2>&1); then
+  bad "05-remote-control.sh stops when Claude is signed out: exited 0" "$out"
+elif [[ $out != *"/login"* ]]; then
+  bad "05-remote-control.sh stops when Claude is signed out: owner's step not named" "$out"
+elif [ -e "$T/home/.config/systemd/user/claude-rc@.service" ] || grep -q '^systemctl' "$LOG"; then
+  bad "05-remote-control.sh stops when Claude is signed out: wrote a unit before stopping" "$(cat "$LOG")"
+else
+  ok "05-remote-control.sh stops when Claude is signed out, naming the owner's step"
+fi
+
+fresh_home
+mkdir -p "$T/home/Workspace/app" "$T/home/Workspace/api"
+if out=$(run STUB_LINGER=no bash "$REPO/scripts/05-remote-control.sh" 2>&1); then
+  bad "05-remote-control.sh stops when lingering is off: exited 0" "$out"
+elif [[ $out != *"lingering is off"* ]] || [ -e "$T/home/.config/systemd/user/claude-rc@.service" ]; then
+  bad "05-remote-control.sh stops when lingering is off, before writing a unit" "$out"
+else
+  ok "05-remote-control.sh stops when lingering is off, before writing a unit"
+fi
+
+fresh_home
+rc="$T/home/.config/claude-rc"
+mkdir -p "$T/home/Workspace/app" "$rc"
+printf '{ "agent": "writer" }\n' >"$rc/app.json"
+echo writer >"$rc/app.started-agent"
+touch -d '2020-01-01' "$rc/app.json"
+out=$(run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes \
+  STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
+  bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+if [[ $out != *"app: running, unchanged"* ]] || grep -q 'restart' "$LOG" || [ "$(stat -c %Y "$rc/app.json")" != "$(date -d 2020-01-01 +%s)" ]; then
+  bad "05-remote-control.sh leaves an unchanged server and its settings file alone" "$out"
+else
+  ok "05-remote-control.sh leaves an unchanged server and its settings file alone"
+fi
+out=$(run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes STUB_RC_UNITS="claude-rc@old.service:inactive" \
+  STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
+  bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+if [[ $out != *"claude-rc@old is set up but not in RC_REPOS"* ]]; then
+  bad "05-remote-control.sh names a stopped server that isn't in RC_REPOS" "$out"
+else
+  ok "05-remote-control.sh names a stopped server that isn't in RC_REPOS"
+fi
+mkdir -p "$T/home/.config/systemd/user/default.target.wants"
+ln -sfn /dev/null "$T/home/.config/systemd/user/default.target.wants/claude-rc@gone.service"
+out=$(run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes \
+  STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
+  bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+rm -f "$T/home/.config/systemd/user/default.target.wants/claude-rc@gone.service"
+if [[ $out != *"claude-rc@gone is set up but not in RC_REPOS"* ]]; then
+  bad "05-remote-control.sh names a server enabled on disk that isn't in RC_REPOS" "$out"
+else
+  ok "05-remote-control.sh names a server enabled on disk that isn't in RC_REPOS"
+fi
+
+# ---- 03-repos.sh --clone-only ------------------------------------------------
+
+fresh_home
+if ! out=$(run bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1); then
+  bad "03-repos.sh --clone-only: exited non-zero" "$out"
+elif [ ! -d "$T/home/Workspace/app/.git" ] || [ ! -d "$T/home/Workspace/api/.git" ]; then
+  bad "03-repos.sh --clone-only: did not clone" "$out"
+elif grep -qE '^(npm|pnpm|bun) |^uv sync' "$LOG"; then
+  bad "03-repos.sh --clone-only: ran an install" "$(cat "$LOG")"
+else
+  ok "03-repos.sh --clone-only clones and runs no install"
+fi
+: >"$LOG"
+out=$(run bash "$REPO/scripts/03-repos.sh" 2>&1 || true)
+if grep -q '^npm ci' "$LOG" && grep -q '^uv sync --frozen' "$LOG"; then
+  ok "03-repos.sh without --clone-only installs by lockfile"
+else
+  bad "03-repos.sh without --clone-only installs by lockfile" "$out"
+fi
+: >"$LOG"
+if out=$(run STUB_GIT_PULL=1 bash "$REPO/scripts/03-repos.sh" 2>&1); then
+  bad "03-repos.sh stops on a failed pull: exited 0" "$out"
+elif [[ $out != *"app: git pull --ff-only failed"* ]] || grep -qE '^(npm|pnpm|bun) |^uv sync' "$LOG"; then
+  bad "03-repos.sh names a failed pull and installs nothing on top of it" "$out"
+else
+  ok "03-repos.sh names a failed pull and installs nothing on top of it"
+fi
+
+# ---- 03-repos.sh: package managers ------------------------------------------
+
+repo_fixture() { # <dir> <lockfile> [package.json]
+  fresh_home
+  mkdir -p "$T/home/Workspace/$1/.git"
+  touch "$T/home/Workspace/$1/$2"
+  [ -z "${3:-}" ] || printf '%s\n' "$3" >"$T/home/Workspace/$1/package.json"
+  : >"$LOG"
+}
+repos() { run REPOS="app=org/app" "$@" bash "$REPO/scripts/03-repos.sh" 2>&1; }
+
+repo_fixture app bun.lock '{"packageManager": "bun@1.4.2+sha512.abc"}'
+out=$(repos) || true
+if ! grep -q '^npx --yes bun@1.4.2 install --frozen-lockfile' "$LOG" || grep -q '^bun install' "$LOG"; then
+  bad "03-repos.sh installs with the bun version a repo's packageManager pins" "$(cat "$LOG")"
+else
+  ok "03-repos.sh installs with the bun version a repo's packageManager pins"
+fi
+repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@12.2.0"}'
+out=$(repos) || true
+if ! grep -q '^npx --yes pnpm@12.2.0 install --frozen-lockfile' "$LOG"; then
+  bad "03-repos.sh installs with the pnpm version a repo's packageManager pins" "$(cat "$LOG")"
+else
+  ok "03-repos.sh installs with the pnpm version a repo's packageManager pins"
+fi
+repo_fixture app bun.lock
+if out=$(repos STUB_BUN_INSTALL=1); then
+  bad "03-repos.sh names a frozen install that failed: exited 0" "$out"
+elif [[ $out != *"app: bun install --frozen-lockfile failed. If the lockfile was written by another bun version, add \"packageManager\": \"bun@<that version>\" to its package.json, or ask a session in app to install its dependencies"* ]]; then
+  bad "03-repos.sh names a frozen install that failed, and what to do" "$out"
+else
+  ok "03-repos.sh names a frozen install that failed, and what to do"
+fi
+repo_fixture app bun.lock '{"packageManager": "bun@1.4.2"}'
+if out=$(repos STUB_NPX_INSTALL=1); then
+  bad "03-repos.sh names a pinned frozen install that failed: exited 0" "$out"
+elif [[ $out != *"app: npx --yes bun@1.4.2 install --frozen-lockfile failed. If the lockfile was written by another bun version than the bun@1.4.2 its package.json pins, correct the pin"* ]]; then
+  bad "03-repos.sh names a pinned frozen install that failed, and what to do" "$out"
+else
+  ok "03-repos.sh names a pinned frozen install that failed, and what to do"
+fi
+# What ran without review is information: the install still counts.
+repo_fixture app package-lock.json
+out=$(repos STUB_NPM_SCRIPTS='{"allowScripts": [{"name": "prisma", "changes": [{"key": "prisma@6.1.0", "change": "pending"}, {"key": "esbuild@0.25.0", "change": "pending"}]}, {"name": "ok", "changes": [{"key": "ok@1.0.0", "change": "allowed"}]}]}') && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out != *"==> For information: dependencies' install scripts no one has reviewed"*"app (npm): prisma@6.1.0, esbuild@0.25.0"* ]] ||
+  [[ $out != *"==> Done"* ]] || grep -q 'install-scripts approve' "$LOG"; then
+  bad "03-repos.sh lists the install scripts npm ran without review, for information" "$out"
+else
+  ok "03-repos.sh lists the install scripts npm ran without review, for information"
+fi
+repo_fixture app package-lock.json
+out=$(repos STUB_NPM_SCRIPTS='not json') && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out != *"app (npm): couldn't be listed, as npm install-scripts ls failed"* ]]; then
+  bad "03-repos.sh says when npm's install scripts can't be listed" "$out"
+else
+  ok "03-repos.sh says when npm's install scripts can't be listed"
+fi
+repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@9.15.9"}'
+out=$(repos) && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out != *"app (pnpm): 9.15.9 runs dependencies' install scripts by default"* ]] || [[ $out != *"==> Done"* ]]; then
+  bad "03-repos.sh says a pin to pnpm before 10 runs install scripts, for information" "$out"
+else
+  ok "03-repos.sh says a pin to pnpm before 10 runs install scripts, for information"
+fi
+for noop in '{}' '{"ignoredBuilds": ["esbuild@0.25.0"]}'; do
+  repo_fixture app pnpm-lock.yaml
+  mkdir -p "$T/home/Workspace/app/node_modules"
+  echo "$noop" >"$T/home/Workspace/app/node_modules/.modules.yaml"
+  touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+  out=$(repos STUB_PNPM_NOOP=1) && rc=0 || rc=$?
+  if [ "$noop" = '{}' ] && { [ "$rc" -ne 0 ] || [[ $out != *"==> Done"* ]]; }; then
+    bad "03-repos.sh reads the inventory a no-op pnpm install left in place" "$out"
+  elif [ "$noop" != '{}' ] && { [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]]; }; then
+    bad "03-repos.sh reads the inventory a no-op pnpm install left in place" "$out"
+  else
+    ok "03-repos.sh reads the inventory a no-op pnpm install left in place ($noop)"
+  fi
+done
+# pnpm 12 on a re-run: the skipped-builds error, with last run's inventory
+repo_fixture app pnpm-lock.yaml
+mkdir -p "$T/home/Workspace/app/node_modules"
+echo '{"ignoredBuilds": ["esbuild@0.25.0"]}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
+touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+out=$(repos STUB_PNPM_IGNORED_AGAIN=1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]] || [[ $out == *"Fix these"* ]]; then
+  bad "03-repos.sh lists pnpm's skipped builds on a re-run that leaves its inventory in place" "$out"
+else
+  ok "03-repos.sh lists pnpm's skipped builds on a re-run that leaves its inventory in place"
+fi
+repo_fixture app pnpm-lock.yaml
+out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0' STUB_PNPM_HOOKFAIL=1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): esbuild@0.25.0. Approve"* ]] || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]]; then
+  bad "03-repos.sh reports a failed pnpm install beside the builds it skipped" "$out"
+else
+  ok "03-repos.sh reports a failed pnpm install beside the builds it skipped"
+fi
+repo_fixture app pnpm-lock.yaml
+if out=$(repos STUB_PNPM_YAML_FLOW='sharp') || [[ $out != *"app (pnpm): unknown, as node_modules/.modules.yaml couldn't be read"* ]]; then
+  bad "03-repos.sh doesn't read a YAML inventory it can't parse as empty" "$out"
+else
+  ok "03-repos.sh doesn't read a YAML inventory it can't parse as empty"
+fi
+repo_fixture app pnpm-lock.yaml
+mkdir -p "$T/home/Workspace/app/node_modules"
+echo '{"ignoredBuilds": ["old@1.0.0"]}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
+touch -d '2020-01-01' "$T/home/Workspace/app/node_modules/.modules.yaml"
+if out=$(repos STUB_PNPM_FAIL=1) || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]] || [[ $out == *"old@1.0.0"* ]]; then
+  bad "03-repos.sh reports a failed pnpm install as failed, not from an older inventory" "$out"
+else
+  ok "03-repos.sh reports a failed pnpm install as failed, not from an older inventory"
+fi
+# What was skipped needs the owner, with the repo's pinned manager's command.
+for case in pnpm pnpm-pinned pnpm-modules-dir pnpm-yaml bun bun-pinned bun-workspace; do
+  case $case in
+    pnpm) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0 sharp@0.33.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0, sharp@0.33.0. Approve the ones the owner trusts with: pnpm approve-builds, then pnpm install --frozen-lockfile" ;;
+    pnpm-pinned) repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@12.2.0"}'
+      out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0. Approve the ones the owner trusts with: npx --yes pnpm@12.2.0 approve-builds, then npx --yes pnpm@12.2.0 install --frozen-lockfile" ;;
+    pnpm-modules-dir) repo_fixture app pnpm-lock.yaml
+      echo "modules-dir=vendor" >"$T/home/Workspace/app/.npmrc"
+      out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0. Approve" ;;
+    pnpm-yaml) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_YAML='esbuild@0.25.0') && rc=0 || rc=$?
+      want="app (pnpm): esbuild@0.25.0. Approve" ;;
+    bun-pinned) repo_fixture app bun.lock '{"packageManager": "bun@1.4.2"}'
+      out=$(repos STUB_BUN_UNTRUSTED=$'./node_modules/core-js @3.40.0\n » [postinstall]: node x') && rc=0 || rc=$?
+      grep -q '^npx --yes bun@1.4.2 pm untrusted' "$LOG" || out="pm untrusted not run with the pinned bun"$'\n'"$out"
+      want="app (bun): core-js@3.40.0. Approve the ones the owner trusts with: npx --yes bun@1.4.2 pm trust <pkg>" ;;
+    bun) repo_fixture app bun.lock; out=$(repos STUB_BUN_UNTRUSTED=$'bun pm untrusted v1.4.2\n\n./node_modules/core-js @3.40.0\n » [postinstall]: node x\n\n./node_modules/protobufjs @7.4.0\n » [postinstall]: node y') && rc=0 || rc=$?
+      want="app (bun): core-js@3.40.0, protobufjs@7.4.0. Approve the ones the owner trusts with: bun pm trust <pkg>" ;;
+    bun-workspace) repo_fixture app bun.lock '{"workspaces": ["packages/*"]}'; out=$(repos) && rc=0 || rc=$?
+      want="app (bun): unknown, as bun lists no skipped install scripts for workspaces' dependencies" ;;
+  esac
+  if [ "$rc" -eq 0 ] || [[ $out != *"==> Needs the owner"*"$want"* ]] || [[ $out == *"==> Done"* ]] || [[ $out == *"Fix these"* ]] ||
+    [[ $out == "pm untrusted not run"* ]] ||
+    grep -qE 'install-scripts approve|approve-builds|pm trust' "$LOG"; then
+    bad "03-repos.sh lists the install scripts $case skipped for the owner, approves none and doesn't report success" "$out"
+  else
+    ok "03-repos.sh lists the install scripts $case skipped for the owner, approves none and doesn't report success"
+  fi
+done
+
+# ---- laptop/push.sh ----------------------------------------------------------
+
+SENTINEL=SENTINEL999
+KEYS="HEADERKEY111 QUERYKEY222 ENVKEY333 $SENTINEL"
+
+push_fixture() {
+  fresh_home
+  local h="$T/home"
+  mkdir -p "$h/.claude/skills/good" "$h/.claude/projects/p" "$T/elsewhere/linked-skill"
+  cat >"$h/.claude.json" <<JSON
+{
+  "mcpServers": {
+    "http-header": {"type": "http", "url": "https://h.example/mcp", "headers": {"Authorization": "Bearer HEADERKEY111"}},
+    "http-query": {"type": "http", "url": "https://q.example/mcp?api_key=QUERYKEY222"},
+    "stdio-env": {"type": "stdio", "command": "npx", "args": ["-y", "some-server"], "env": {"TOKEN": "ENVKEY333"}},
+    "mac-path": {"type": "stdio", "command": "/Users/someone/bin/server", "args": [], "env": {}},
+    "not-chosen": {"type": "http", "url": "https://n.example/mcp", "headers": {"X-Key": "$SENTINEL"}}
+  },
+  "projects": {"/Users/someone/proj": {"mcpServers": {"proj-server": {"type": "http", "url": "https://p.example/mcp"}}}}
+}
+JSON
+  printf '# Instructions\n@~/somewhere/else.md\n' >"$h/.claude/CLAUDE.md"
+  echo '{}' >"$h/.claude/settings.json"
+  echo "a skill" >"$h/.claude/skills/good/SKILL.md"
+  ln -s "$h/.claude.json" "$h/.claude/skills/good/leak"
+  echo "notes kept elsewhere" >"$T/elsewhere/notes.md"
+  ln -s "$T/elsewhere/notes.md" "$h/.claude/skills/good/notes"
+  mkdir -p "$h/.ssh"
+  echo "$SENTINEL private key" >"$h/.ssh/id_test"
+  ln "$h/.ssh/id_test" "$h/.claude/skills/good/sshlink"
+  mkdir -p "$h/.claude/backups" "$h/.claude/skills/good/node_modules/dep"
+  echo "{\"mcpServers\": {\"x\": {\"headers\": {\"K\": \"$SENTINEL\"}}}}" >"$h/.claude/backups/.claude.json.backup.1"
+  ln -s "$h/.claude/backups/.claude.json.backup.1" "$h/.claude/skills/good/backup"
+  echo "{\"mcpServers\": {\"x\": {\"headers\": {\"K\": \"$SENTINEL\"}}}}" >"$h/.claude.json.backup"
+  ln -s "$h/.claude.json.backup" "$h/.claude/skills/good/oldbackup"
+  echo "{\"mcpServers\": {\"x\": {\"headers\": {\"K\": \"$SENTINEL\"}}}}" >"$T/elsewhere/kept-backup"
+  ln -s "$T/elsewhere/kept-backup" "$h/.claude.json.backup.2"
+  ln -s "$T/elsewhere/kept-backup" "$h/.claude/skills/good/keptlink"
+  echo "module.exports = 1" >"$h/.claude/skills/good/node_modules/dep/index.js"
+  echo "$SENTINEL commands" >"$T/elsewhere/fish_history"
+  ln -s "$T/elsewhere/fish_history" "$h/.claude/skills/good/fishlink"
+  mkdir -p "$h/.claude/skills/git-history"
+  echo "a skill about history" >"$h/.claude/skills/git-history/SKILL.md"
+  echo "a linked skill" >"$T/elsewhere/linked-skill/SKILL.md"
+  ln -s "$T/elsewhere/linked-skill" "$h/.claude/skills/linked"
+  echo "$SENTINEL" >"$h/.claude/projects/p/history.jsonl"
+  printf '[user]\n\tname = Test Owner\n\temail = owner@example.com\n' >"$h/.gitconfig"
+}
+
+ssh_call_with() { # prints the number of the first ssh call whose arguments hold $1
+  { grep -l -- "$1" "$T"/ssh/*.args 2>/dev/null || true; } | head -1 | xargs -r basename | cut -d. -f1
+}
+
+push_fixture
+out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors http-header,http-query,stdio-env,mac-path 2>&1) || true
+n=$(ssh_call_with 04-connectors.sh)
+leaked=
+for k in $KEYS; do [[ $out != *"$k"* ]] || leaked+="$k "; done
+if [ -z "$n" ]; then
+  bad "push.sh sends the chosen connectors: no call to 04-connectors.sh" "$out"
+elif [ "$(jq -r 'keys | join(",")' "$T/ssh/$n.in")" != "http-header,http-query,mac-path,stdio-env" ]; then
+  bad "push.sh sends exactly the chosen connectors" "$(jq -r 'keys | join(",")' "$T/ssh/$n.in")"
+elif grep -l "$SENTINEL" "$T"/ssh/*.in >/dev/null 2>&1; then
+  bad "push.sh never sends the server that was not chosen" "$(grep -l "$SENTINEL" "$T"/ssh/*.in)"
+elif [ -n "$leaked" ]; then
+  bad "push.sh prints no connector value" "printed: $leaked"
+elif [[ $out != *"http-header"* || $out != *"stdio-env"* ]]; then
+  bad "push.sh previews the chosen connector names" "$out"
+else
+  ok "push.sh sends only the chosen connectors, previews names and prints no value"
+fi
+CHOSEN_JSON="$T/chosen.json"
+cp "$T/ssh/$n.in" "$CHOSEN_JSON" 2>/dev/null || echo '{}' >"$CHOSEN_JSON"
+want=$(jq -S '.mcpServers | with_entries(select(.key | IN("http-header", "http-query", "stdio-env", "mac-path")))' "$T/home/.claude.json")
+if [ "$(jq -S . "$CHOSEN_JSON" 2>/dev/null)" = "$want" ]; then
+  ok "push.sh sends each chosen definition whole"
+else
+  bad "push.sh sends each chosen definition whole" "$(cat "$CHOSEN_JSON")"
+fi
+
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ]; then
+  bad "push.sh copies the config: no archive sent" "$out"
+elif ! grep -qx 'skills/linked/SKILL.md' <<<"$members" || ! grep -qx 'skills/good/SKILL.md' <<<"$members"; then
+  bad "push.sh sends a symlinked skill under its own name" "$members"
+elif grep -qx 'skills/good/leak' <<<"$members"; then
+  bad "push.sh drops a link to a forbidden file" "$members"
+elif [[ $out != *"skills/good/leak"* ]]; then
+  bad "push.sh names the dropped link" "$out"
+elif grep -qx 'skills/good/sshlink' <<<"$members" || [[ $out != *"skills/good/sshlink: has other hard links"* ]]; then
+  bad "push.sh drops and names a hard link to a file in ~/.ssh" "$members"
+elif grep -qx 'skills/good/backup' <<<"$members" || [[ $out != *"skills/good/backup: points into ~/.claude/backups"* ]]; then
+  bad "push.sh drops and names a link into ~/.claude/backups" "$out"
+elif grep -qx 'skills/good/oldbackup' <<<"$members" || [[ $out != *"skills/good/oldbackup: points into a backup of Claude Code's state"* ]]; then
+  bad "push.sh drops and names a link to a ~/.claude.json backup beside it" "$out"
+elif grep -qx 'skills/good/keptlink' <<<"$members" || [[ $out != *"skills/good/keptlink: points into a backup of Claude Code's state"* ]]; then
+  bad "push.sh drops a link to the file a ~/.claude.json backup links to" "$out"
+elif grep -q 'skills/good/node_modules' <<<"$members" || [[ $out != *"skills/good/node_modules: not copied: install or clone it on the box"* ]]; then
+  bad "push.sh leaves out a skill's node_modules and names it" "$out"
+elif grep -qx 'skills/good/fishlink' <<<"$members"; then
+  bad "push.sh drops a link to a shell history file" "$members"
+elif grep -q "$SENTINEL" "$T/ssh/$c.in"; then
+  bad "push.sh sends no content of a forbidden file" "$members"
+elif ! grep -qx 'skills/git-history/SKILL.md' <<<"$members"; then
+  bad "push.sh sends a skill whose name holds 'history'" "$members"
+elif [[ $out != *"@~/somewhere/else.md"* ]]; then
+  bad "push.sh names an import from outside what was sent" "$out"
+else
+  ok "push.sh sends a symlinked skill, drops and names a link to ~/.claude.json, names an outside import"
+fi
+
+if [[ $out == *"skills/good/notes  -> $T/elsewhere/notes.md"* ]]; then
+  ok "push.sh previews a symlink inside a skill with its target"
+else
+  bad "push.sh previews a symlink inside a skill with its target" "$out"
+fi
+push_fixture
+mkdir -p "$T/home/.claude/skills/synced/from-web" "$T/home/.claude/skills/.trash/old"
+echo "synced" >"$T/home/.claude/skills/synced/from-web/SKILL.md"
+echo "deleted" >"$T/home/.claude/skills/.trash/old/SKILL.md"
+printf '@~/Workspace/cli-agents/shared/coding.md\n@~/Workspace/cli-agents/missing.md\n@~/Workspace/not-on-box/notes.md\n' >>"$T/home/.claude/CLAUDE.md"
+ln -s "$T/home/.claude/skills/.trash/old" "$T/home/.claude/skills/good/trashlink"
+out=$(printf 'yes\n' | run STUB_BOX_PRESENT='Workspace/cli-agents/shared/coding.md' bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ] || grep -qE '^skills/(synced|\.trash)|trashlink' <<<"$members" ||
+  [[ $out != *"skills/synced: points into claude.ai's synced skills"* ]] || [[ $out != *"skills/.trash: points into Claude Code's deleted skills"* ]] ||
+  [[ $out != *"skills/good/trashlink: points into Claude Code's deleted skills"* ]]; then
+  bad "push.sh leaves out skills/synced and skills/.trash, and names them" "$out"$'\n'"$members"
+elif [[ $out == *"@~/Workspace/cli-agents/shared/coding.md"* ]] || [[ $out != *"@~/Workspace/cli-agents/missing.md"* ]] ||
+  [[ $out != *"@~/Workspace/not-on-box/notes.md"* ]]; then
+  bad "push.sh flags a ~/Workspace path only when it doesn't exist on the box" "$out"
+else
+  ok "push.sh leaves out skills/synced and skills/.trash, and flags a ~/Workspace path only when it doesn't exist on the box"
+fi
+push_fixture
+rm "$T/home/.claude.json"
+mkfifo "$T/home/.claude.json"
+(
+  exec 7>"$T/home/.claude.json"
+  echo "{\"mcpServers\": {\"x\": {\"headers\": {\"K\": \"$SENTINEL\"}}}}" >"$T/home/.claude.json.backup.late"
+  ln -s "$T/home/.claude.json.backup.late" "$T/home/.claude/skills/good/latelink"
+  echo '{}' >&7
+  exec 7>&-
+  # Any later open reads a plain file, so nothing else waits on the pipe.
+  rm -f "$T/home/.claude.json"
+  echo '{}' >"$T/home/.claude.json"
+) &
+writer=$!
+late=$(printf 'no\n' | run timeout 30 bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+kill "$writer" 2>/dev/null || true
+wait "$writer" || true
+if [[ $late != *"skills/good/latelink: points into a backup of Claude Code's state"* ]]; then
+  bad "push.sh drops a link to a backup written after it listed the home directory" "$late"
+else
+  ok "push.sh drops a link to a backup written after it listed the home directory"
+fi
+
+# A laptop with no ~/.claude, no ~/.claude.json and no git identity: nothing
+# of the owner's is sent, and 04-connectors.sh only lists the account's status.
+fresh_home
+out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) && rc=0 || rc=$?
+n=$(ssh_call_with 04-connectors.sh)
+if [ "$rc" -ne 0 ] || [ -n "$(ssh_call_with tar)" ] || [ -n "$(ssh_call_with 'git config')" ] ||
+  [ -z "$n" ] || [ "$(cat "$T/ssh/$n.in")" != "{}" ] ||
+  [[ $out != *"nothing to copy"* ]] || [[ $out != *"none on this laptop"* ]]; then
+  bad "push.sh on a laptop with no Claude config and no git identity sends nothing" "$out"
+else
+  ok "push.sh on a laptop with no Claude config and no git identity sends nothing"
+fi
+
+push_fixture
+rm "$T/home/.claude.json"
+mkfifo "$T/home/.claude.json"
+(
+  exec 7>"$T/home/.claude.json"
+  mkdir -p "$T/home/.claude/skills/.trash/late"
+  echo "deleted late" >"$T/home/.claude/skills/.trash/late/SKILL.md"
+  echo '{}' >&7
+  exec 7>&-
+  rm -f "$T/home/.claude.json"
+  echo '{}' >"$T/home/.claude.json"
+) &
+writer=$!
+out=$(printf 'yes\n' | run timeout 30 bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+kill "$writer" 2>/dev/null || true
+wait "$writer" || true
+c=$(ssh_call_with tar)
+if [ -z "$c" ] || tar -tf "$T/ssh/$c.in" 2>/dev/null | grep -q '^skills/\.trash' || [[ $out != *"skills/.trash: points into Claude Code's deleted skills"* ]]; then
+  bad "push.sh leaves out a skills/.trash Claude Code creates while it runs" "$out"
+else
+  ok "push.sh leaves out a skills/.trash Claude Code creates while it runs"
+fi
+
+push_fixture
+out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+n=$(ssh_call_with 04-connectors.sh)
+if [ -z "$n" ] || [ "$(cat "$T/ssh/$n.in")" != "{}" ]; then
+  bad "push.sh --connectors none sends no connector" "$out"
+elif [ -z "$(ssh_call_with tar)" ]; then
+  bad "push.sh --connectors none still copies the config" "$out"
+else
+  ok "push.sh --connectors none sends no connector"
+fi
+
+push_fixture
+out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none --exclude "$T/home/.claude/skills/linked" 2>&1) || true
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ] || grep -q '^skills/linked' <<<"$members" || [[ $out != *"skills/linked: excluded"* ]]; then
+  bad "push.sh honours --exclude given as a full path" "$out"$'\n'"$members"
+else
+  ok "push.sh honours --exclude given as a full path"
+fi
+
+push_fixture
+if out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none --exclude "$T/elsewhere" 2>&1); then
+  bad "push.sh refuses an --exclude outside ~/.claude: exited 0" "$out"
+elif [ -n "$(ls "$T/ssh" 2>/dev/null)" ] || [[ $out != *"is not under ~/.claude"* ]]; then
+  bad "push.sh refuses an --exclude outside ~/.claude before sending anything" "$out"
+else
+  ok "push.sh refuses an --exclude outside ~/.claude before sending anything"
+fi
+
+push_fixture
+out=$(printf 'yes\n' | run STUB_SSH_FAIL=tar bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+if [[ $out != *"Copying the config failed"* ]] || [[ $out == *"Copied into"* ]] || [ -n "$(ssh_call_with 04-connectors.sh)" ]; then
+  bad "push.sh reports a failed copy as failed and sends nothing more" "$out"
+else
+  ok "push.sh reports a failed copy as failed and sends nothing more"
+fi
+
+# A file replaced while the confirmation prompt is open is not the one previewed:
+# what is sent is what the preview read.
+push_fixture
+mkfifo "$T/answer"
+run bash "$REPO/laptop/push.sh" agent@box --connectors none <"$T/answer" >"$T/push.out" 2>&1 &
+push_pid=$!
+exec 7>"$T/answer"
+for _ in $(seq 40); do
+  grep -q 'Send these to' "$T/push.out" 2>/dev/null && break
+  sleep 0.25
+done
+rm "$T/home/.claude/skills/good/SKILL.md"
+echo "a different file under the same name" >"$T/home/.claude/skills/good/SKILL.md"
+echo yes >&7
+exec 7>&-
+wait "$push_pid" || true
+rm -f "$T/answer"
+c=$(ssh_call_with tar)
+sent_skill=
+[ -z "$c" ] || sent_skill=$(tar -xOf "$T/ssh/$c.in" skills/good/SKILL.md 2>/dev/null || true)
+if [ "$sent_skill" != "a skill" ]; then
+  bad "push.sh sends the bytes the preview read, not a file swapped in after it" "$(cat "$T/push.out")"$'\n'"sent: $sent_skill"
+else
+  ok "push.sh sends the bytes the preview read, not a file swapped in after it"
+fi
+
+# A skill added while the confirmation prompt is open was never previewed.
+push_fixture
+mkfifo "$T/answer"
+run bash "$REPO/laptop/push.sh" agent@box --connectors none <"$T/answer" >"$T/push.out" 2>&1 &
+push_pid=$!
+exec 7>"$T/answer"
+for _ in $(seq 40); do
+  grep -q 'Send these to' "$T/push.out" 2>/dev/null && break
+  sleep 0.25
+done
+mkdir -p "$T/home/.claude/skills/late"
+echo "added after the preview" >"$T/home/.claude/skills/late/SKILL.md"
+echo yes >&7
+exec 7>&-
+wait "$push_pid" || true
+rm -f "$T/answer"
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ] || grep -q '^skills/late' <<<"$members"; then
+  bad "push.sh sends only what the preview showed" "$(cat "$T/push.out")"$'\n'"$members"
+else
+  ok "push.sh sends only what the preview showed"
+fi
+
+push_fixture
+out=$(printf 'no\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors http-header 2>&1) || true
+if [ -n "$(ls "$T/ssh" 2>/dev/null)" ]; then
+  bad "push.sh sends nothing unless the answer is yes" "$out"
+else
+  ok "push.sh sends nothing unless the answer is yes"
+fi
+
+HEAD_SHA=$(git -C "$REPO" rev-parse HEAD)
+readme_line=$(grep -F 'raw.githubusercontent.com/' "$REPO/README.md" | grep -F '/laptop/push.sh' | head -1)
+if [[ $readme_line != *'d=$(mktemp -d)'* || $readme_line != *'curl -fsSL -o "$d/push.sh" https://raw.githubusercontent.com/'* ||
+  $readme_line != *'/<commit>/laptop/push.sh && /bin/bash "$d/push.sh" '* || $readme_line =~ \|[[:space:]]*(/bin/)?(ba)?sh ]] ||
+  grep -qF ':/opt/cloud-box/laptop/push.sh' "$REPO/README.md"; then
+  bad "the README's push.sh line downloads at a commit to a private file, then runs it with /bin/bash" "$readme_line"
+else
+  ok "the README's push.sh line downloads at a commit to a private file, then runs it with /bin/bash"
+fi
+cmd=${readme_line//<commit>/$HEAD_SHA}
+cmd=${cmd//<box user>@<box name>/agent@box}
+cmd=${cmd//<name,name>/none}
+push_fixture
+out=$(printf 'yes\n' | run bash -c "$cmd" 2>&1) || true
+if [ -z "$(ssh_call_with tar)" ]; then
+  bad "the README's push.sh line runs push.sh from the commit it names" "$out"
+else
+  ok "the README's push.sh line runs push.sh from the commit it names"
+fi
+push_fixture
+if out=$(printf 'yes\n' | run STUB_CURL_FAIL=1 bash -c "$cmd" 2>&1); then
+  bad "the README's push.sh line exits non-zero when the download fails" "$out"
+elif [ -n "$(ls "$T/ssh" 2>/dev/null)" ]; then
+  bad "the README's push.sh line runs nothing when the download fails" "$out"
+else
+  ok "the README's push.sh line runs nothing when the download fails"
+fi
+
+# ---- 04-connectors.sh --------------------------------------------------------
+
+fresh_home
+out=$(run bash "$REPO/scripts/04-connectors.sh" <"$CHOSEN_JSON" 2>&1) || true
+leaked=
+for k in $KEYS CLAUDEAIKEY444 DIAGKEY666 h.example q.example some-server; do [[ $out != *"$k"* ]] || leaked+="$k "; done
+registered=$(find "$T/claude-registry" -mindepth 1 -printf '%f\n' 2>/dev/null | sort | tr '\n' ' ')
+if [ "$registered" != "http-header http-query stdio-env " ]; then
+  bad "04-connectors.sh registers the portable servers" "registered: $registered"$'\n'"$out"
+elif [[ $out != *"mac-path: skipped"* ]]; then
+  bad "04-connectors.sh skips and names the macOS-path server" "$out"
+elif [ -n "$leaked" ]; then
+  bad "04-connectors.sh prints no key, URL or command line" "printed: $leaked"$'\n'"$out"
+elif [[ $out != *'claude mcp login "claude.ai Example" --no-browser'* ]]; then
+  bad "04-connectors.sh names the claude.ai sign-in step" "$out"
+elif [[ $out != *"claude.ai Broken: failed to connect"* ]]; then
+  bad "04-connectors.sh prints a fixed label for a failed connection" "$out"
+else
+  ok "04-connectors.sh registers the portable servers, skips the macOS one, prints no value"
+fi
+# Content and modification time, so a remove and re-add of the same definition
+# shows as a change.
+registry_state() { { find "$T/claude-registry" -type f -printf '%f %T@\n' | sort && cat "$T"/claude-registry/*; } 2>/dev/null || true; }
+before=$(registry_state)
+jq '."stdio-env".command = "/Users/someone/bin/server"' "$CHOSEN_JSON" >"$T/rerun.json"
+out=$(run bash "$REPO/scripts/04-connectors.sh" <"$T/rerun.json" 2>&1) || true
+if [ "$(registry_state)" != "$before" ]; then
+  bad "04-connectors.sh run twice leaves the existing registrations alone" "$out"
+elif [ "$(grep -c 'already registered' <<<"$out")" != 3 ]; then
+  bad "04-connectors.sh run twice names the existing registrations" "$out"
+elif [[ $out != *"    http-header: connected"* || $out != *"    stdio-env: connected"* ]]; then
+  bad "04-connectors.sh run twice still lists the existing registrations' status" "$out"
+else
+  ok "04-connectors.sh run twice leaves the existing registrations alone and names them"
+fi
+
+fresh_home
+out=$(printf '{"bad": {"command": "x", "args": "SECRETARGS777"}, "bad2": {"command": "x", "args": [{"k": "SECRETARGS888"}]}, "bad3": {"type": "bogus", "url": "https://x.example"}, "bad4": {"command": "x", "args": false}}' |
+  run bash "$REPO/scripts/04-connectors.sh" 2>&1) || true
+if [[ $out == *SECRETARGS* ]] || [[ $out != *"bad: skipped – the definition is not in the form"* ]] ||
+  [[ $out != *"bad2: skipped – the definition is not in the form"* ]] || [[ $out != *"bad3: skipped – the definition is not in the form"* ]] ||
+  [[ $out != *"bad4: skipped – the definition is not in the form"* ]] || [ -n "$(ls "$T/claude-registry" 2>/dev/null)" ]; then
+  bad "04-connectors.sh skips a malformed definition without printing it" "$out"
+else
+  ok "04-connectors.sh skips a malformed definition without printing it"
+fi
+
+fresh_home
+out=$(printf '{}' | run STUB_MCP_LIST_FAIL=1 bash "$REPO/scripts/04-connectors.sh" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"claude mcp list ended with an error"* ]]; then
+  bad "04-connectors.sh reports a status list it couldn't read" "$out"
+else
+  ok "04-connectors.sh reports a status list it couldn't read"
+fi
+
+for step in "02-tailscale-lockdown.sh close" 06-handover.sh; do
+  line=$(grep -F 'find /opt/cloud-box' "$REPO/README.md" | grep -F "/opt/cloud-box/scripts/$step;" || true)
+  mkdir -p "$T/hc/cb/scripts"
+  printf '#!/bin/bash\necho STEP-RAN\n' >"$T/hc/cb/scripts/${step%% *}"
+  chmod -R go-w "$T/hc"
+  chmod 755 "$T/hc/cb/scripts/${step%% *}"
+  f=${line//\/opt\/cloud-box/$T/hc/cb}
+  f=${f//find \/ \/opt -maxdepth 0/find $T $T/hc -maxdepth 0}
+  f=${f//! -uid 0/! -uid $(id -u)}
+  clean=$(bash -c "$f" 2>&1) || true
+  ln -s nowhere "$T/hc/cb/scripts/link"
+  linked=$(bash -c "$f" 2>&1) || true
+  rm "$T/hc/cb/scripts/link"
+  mkdir "$T/hc/cb/locked"
+  chmod 000 "$T/hc/cb/locked"
+  unreadable=$(bash -c "$f" 2>&1) || true
+  chmod 755 "$T/hc/cb/locked"
+  rmdir "$T/hc/cb/locked"
+  chmod 775 "$T/hc"
+  parent=$(bash -c "$f" 2>&1) || true
+  rm -rf "$T/hc"
+  if [[ $line != *'find / /opt -maxdepth 0'* ]]; then
+    bad "the README's $step line checks the checkout and its parents first" "$line"
+  elif [ "$clean" != STEP-RAN ] || [[ $linked == *STEP-RAN* ]] || [[ $linked != *"refusing: "*"/scripts/link (a symlink"* ]] ||
+    [[ $unreadable == *STEP-RAN* ]] || [[ $unreadable != *"refusing: the checkout scan failed"* ]] ||
+    [[ $parent == *STEP-RAN* ]] || [[ $parent != *"refusing: $T/hc ("* ]]; then
+    bad "the README's $step line runs only from a clean checkout under safe parents, and not when the scan fails" \
+      "clean: $clean"$'\n'"linked: $linked"$'\n'"unreadable: $unreadable"$'\n'"parent: $parent"
+  else
+    ok "the README's $step line runs only from a clean checkout under safe parents, and not when the scan fails"
+  fi
+done
+
+# ---- keys: base and handover -------------------------------------------------
+
+grant() { run bash -c '. "$1" && read_inputs && grant_operator_key' _ "$REPO/scripts/lib.sh" 2>&1; }
+
+rm -rf "$T/state" "$T/run"
+printf '%s\n' "$OTHERKEY" >"$T/keys/user_ak"
+out=$(grant)
+out2=$(grant)
+if [ "$(grep -c -F "$OP_BLOB" "$T/keys/user_ak")" != 1 ]; then
+  bad "base adds the operator's key exactly once over two runs" "$out"$'\n'"$out2"$'\n'"$(cat "$T/keys/user_ak")"
+elif ! grep -qF "$OTHERKEY" "$T/keys/user_ak"; then
+  bad "base leaves an unrelated key in place" "$(cat "$T/keys/user_ak")"
+elif [ "$(cat "$T/state/operator-grant" 2>/dev/null)" != "agent $OP_BLOB" ]; then
+  bad "base records the account and key it granted, once" "$(cat "$T/state/operator-grant" 2>&1)"
+else
+  ok "base adds the operator's key once, leaves an unrelated key and records the grant"
+fi
+printf '# %s\n%s\n' "$OPKEY" "$OTHERKEY" >"$T/keys/user_ak"
+out=$(grant)
+if [ "$(grep -v '^#' "$T/keys/user_ak" | grep -c -F "$OP_BLOB")" != 1 ]; then
+  bad "base adds the key when only a commented-out copy is there" "$out"$'\n'"$(cat "$T/keys/user_ak")"
+else
+  ok "base adds the key when only a commented-out copy is there"
+fi
+printf '%s ssh-ed25519 %s\n' "$OTHERKEY" "$OP_BLOB" >"$T/keys/user_ak"
+out=$(grant)
+if ! grep -qxF "$OPKEY" "$T/keys/user_ak"; then
+  bad "base adds the key when another key's comment holds it" "$out"$'\n'"$(cat "$T/keys/user_ak")"
+else
+  ok "base adds the key when another key's comment holds it"
+fi
+# A directory where the key file should be: no write to it can succeed.
+mkdir -p "$T/userkeys/akdir"
+if out=$(run USER_AUTHORIZED_KEYS="$T/userkeys/akdir" bash -c '. "$1" && read_inputs && grant_operator_key' _ "$REPO/scripts/lib.sh" 2>&1); then
+  bad "base stops when the box user's key file can't be written: exited 0" "$out"
+elif [[ $out == *"added the operator's key"* ]]; then
+  bad "base stops when the box user's key file can't be written" "$out"
+else
+  ok "base stops when the box user's key file can't be written"
+fi
+mkdir -p "$T/state"
+touch "$T/state/handed-over"
+printf '%s\n' "$OTHERKEY" >"$T/keys/user_ak"
+out=$(grant)
+if grep -qF "$OP_BLOB" "$T/keys/user_ak"; then
+  bad "base adds no key once the box is handed over" "$out"
+else
+  ok "base adds no key once the box is handed over"
+fi
+
+handover_fixture() {
+  rm -rf "$T/state" "$T/run" "$T/sshd/d"
+  mkdir -p "$T/state" "$T/sshd/d"
+  touch "$T/state/closed"
+  printf '%s\n%s\n' "$OPKEY" "$OTHERKEY" >"$T/keys/root_ak"
+  printf 'no-pty %s\n%s\n' "$OPKEY" "$OTHERKEY" >"$T/keys/user_ak"
+  printf 'agent %s\n' "$OP_BLOB" >"$T/state/operator-grant"
+  : >"$LOG"
+}
+
+handover_fixture
+if ! out=$(run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" 2>&1); then
+  bad "handover runs after a confirmed close" "$out"
+elif grep -qF "$OP_BLOB" "$T/keys/root_ak" "$T/keys/user_ak"; then
+  bad "handover removes the operator's key from both files" "$(cat "$T/keys/root_ak" "$T/keys/user_ak")"
+elif ! grep -qF "$OTHERKEY" "$T/keys/root_ak" || ! grep -qF "$OTHERKEY" "$T/keys/user_ak"; then
+  bad "handover leaves an unrelated key in both files" "$(cat "$T/keys/root_ak" "$T/keys/user_ak")"
+elif [[ $out != *"$OTHER_FP"* ]] || [[ $out == *"$OP_FP"* ]]; then
+  bad "handover prints the remaining keys' fingerprints" "$out"
+elif [[ $out == *someone-else* || $out == *operator@test* ]]; then
+  bad "handover prints no key comment" "$out"
+elif [[ $out == *"$OTHER_BLOB"* || $out == *"$OP_BLOB"* ]]; then
+  bad "handover prints no key line" "$out"
+elif [ ! -e "$T/state/handed-over" ]; then
+  bad "handover leaves its marker" "$out"
+else
+  ok "handover removes the operator's key from both files, keeps the other, prints fingerprints only"
+fi
+box_repo="BOX_REPO=$(printf '%q' "$REPO") "
+[ "$REPO" != /opt/cloud-box ] || box_repo=
+if [[ $out == *"raw.githubusercontent.com/example-org/cloud-box/$HEAD_SHA/laptop/push.sh && $box_repo/bin/bash \"\$d/push.sh\" agent@<box name>"* &&
+  $out == *'curl -fsSL -o "$d/push.sh"'* ]]; then
+  ok "handover prints the laptop's push.sh line at the checkout's commit, with the checkout's path"
+else
+  bad "handover prints the laptop's push.sh line at the checkout's commit, with the checkout's path" "$out"
+fi
+handover_fixture
+out=$(run STUB_UID=0 STUB_PUSH_DIFF=1 bash "$REPO/scripts/06-handover.sh" 2>&1) || true
+if [[ $out == *raw.githubusercontent.com* ]] || [[ $out != *"laptop/push.sh here differs from $HEAD_SHA"* ]] ||
+  [[ $out != *'t=$(mktemp '*'/laptop/push.sh.XXXXXX) && git -C '*' show HEAD:laptop/push.sh >"$t" && chmod 755 "$t" && mv "$t" '*' || { rm -f "$t"; false; }'* ]]; then
+  bad "handover prints no laptop line when laptop/push.sh differs from the commit" "$out"
+else
+  ok "handover prints no laptop line when laptop/push.sh differs from the commit"
+fi
+handover_fixture
+printf 'agent %s\n' "$OTHER_BLOB" >"$T/state/operator-grant"
+if out=$(run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" 2>&1); then
+  bad "handover refuses inputs that don't name the key the base granted: exited 0" "$out"
+elif [[ $out != *"granted agent a key that this run's BOX_USER and OPERATOR_PUBKEY don't name"* ]] ||
+  [ -e "$T/state/handed-over" ] || ! grep -qF "$OP_BLOB" "$T/keys/root_ak"; then
+  bad "handover refuses inputs that don't name the key the base granted, before changing anything" "$out"
+else
+  ok "handover refuses inputs that don't name the key the base granted, before changing anything"
+fi
+handover_fixture
+rm -f "$T/state/operator-grant"
+if out=$(run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" 2>&1) || [[ $out != *"holds no record of the key 01-base.sh granted"* ]] ||
+  [ -e "$T/state/handed-over" ]; then
+  bad "handover refuses when no grant is on record, before changing anything" "$out"
+else
+  ok "handover refuses when no grant is on record, before changing anything"
+fi
+handover_fixture
+printf 'agent %s' "$OP_BLOB" >"$T/state/operator-grant"
+if ! out=$(run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" 2>&1); then
+  bad "handover reads a grant record whose last line has no newline" "$out"
+else
+  ok "handover reads a grant record whose last line has no newline"
+fi
+# A base run that records another grant while the handover waits for the keys
+# lock: the handover reads the record only once it holds the lock.
+handover_fixture
+mkdir -p "$T/run"
+rm -f "$T/held" "$T/release" "$T/keys-lock-tried"
+(
+  exec 8>"$T/run/keys.lock"
+  flock 8
+  touch "$T/held"
+  for _ in $(seq 400); do [ -e "$T/release" ] && break; sleep 0.05; done
+) &
+holder=$!
+for _ in $(seq 200); do [ -e "$T/held" ] && break; sleep 0.05; done
+run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" >"$T/ho.out" 2>&1 &
+ho=$!
+for _ in $(seq 200); do
+  [ -e "$T/keys-lock-tried" ] && { lock_tried=1; break; }
+  sleep 0.05
+done
+printf 'agent %s\n' "$OTHER_BLOB" >>"$T/state/operator-grant"
+touch "$T/release"
+wait "$holder" || true
+wait "$ho" && rc=0 || rc=$?
+out=$(cat "$T/ho.out")
+rm -f "$T/held" "$T/release" "$T/keys-lock-tried"
+if [ -z "${lock_tried:-}" ] || [ "$rc" -eq 0 ] || [[ $out != *"granted agent a key that this run's BOX_USER and OPERATOR_PUBKEY don't name"* ]]; then
+  bad "handover reads the recorded grant only once it holds the keys lock" "$out"
+else
+  ok "handover reads the recorded grant only once it holds the keys lock"
+fi
+handover_fixture
+mkdir -p "$T/wp/repo"
+cp -r "$REPO/scripts" "$T/wp/repo/"
+chmod -R go-w "$T/wp/repo"
+chmod 775 "$T/wp"
+if out=$(run STUB_UID=0 CLOUD_BOX_TRUSTED_DIR="$T" bash "$T/wp/repo/scripts/06-handover.sh" 2>&1) || [[ $out != *"$T/wp can be changed by an account other than root"* ]]; then
+  bad "a root script refuses a checkout inside a directory another account can write" "$out"
+else
+  ok "a root script refuses a checkout inside a directory another account can write"
+fi
+# A link in a safe directory to a checkout under a writable one, and a link in
+# a writable directory to a safe checkout.
+mkdir -p "$T/safe/repo"
+cp -r "$REPO/scripts" "$T/safe/repo/"
+chmod -R go-w "$T/safe"
+ln -s "$T/wp/repo" "$T/safe/link"
+ln -s "$T/safe/repo" "$T/wp/link"
+for via in safe/link wp/link; do
+  if out=$(run STUB_UID=0 CLOUD_BOX_TRUSTED_DIR="$T" bash "$T/$via/scripts/06-handover.sh" 2>&1) ||
+    [[ $out != *"started through $T/$via, which reaches the checkout through a symlink"* ]]; then
+    bad "a root script refuses to run through a symlink ($via)" "$out"
+  else
+    ok "a root script refuses to run through a symlink ($via)"
+  fi
+done
+rm -rf "$T/wp" "$T/safe"
+handover_fixture
+mkdir -p "$T/ls/repo"
+cp -r "$REPO/scripts" "$T/ls/real-scripts"
+chmod -R go-w "$T/ls"
+ln -s ../real-scripts "$T/ls/repo/scripts"
+if out=$(run STUB_UID=0 CLOUD_BOX_TRUSTED_DIR="$T" bash "$T/ls/repo/scripts/06-handover.sh" 2>&1) ||
+  [[ $out != *"$T/ls/repo/scripts is a symlink, which a root step won't run through"* ]]; then
+  bad "a root script refuses a checkout holding a symlink" "$out"
+else
+  ok "a root script refuses a checkout holding a symlink"
+fi
+rm -rf "$T/ls"
+handover_fixture
+out=$(run STUB_UID=0 STUB_ORIGIN="https://someone:SECRETTOKEN999@github.com/example-org/cloud-box.git" bash "$REPO/scripts/06-handover.sh" 2>&1) || true
+if [[ $out == *SECRETTOKEN999* ]] || [[ $out != *"isn't a github.com URL this can read"* ]]; then
+  bad "handover never prints an origin URL" "$out"
+else
+  ok "handover never prints an origin URL"
+fi
+printf '%s\n' "$OTHERKEY" >"$T/keys/user_ak"
+grant >/dev/null
+if grep -qF "$OP_BLOB" "$T/keys/user_ak"; then
+  bad "after handover, base does not grant the operator's key again"
+else
+  ok "after handover, base does not grant the operator's key again"
+fi
+
+handover_fixture
+chmod 555 "$T/keys"
+if out=$(run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" 2>&1); then
+  bad "handover stops when a key file can't be rewritten: exited 0" "$out"
+elif [[ $out != *"could not rewrite"* ]] || [[ $out == *"Handover done"* ]]; then
+  bad "handover stops when a key file can't be rewritten" "$out"
+else
+  ok "handover stops when a key file can't be rewritten"
+fi
+chmod 755 "$T/keys"
+
+handover_fixture
+printf '%s\n' "$OPKEY" >"$T/userkeys/ak"
+chmod 000 "$T/userkeys"
+if out=$(run STUB_UID=0 USER_AUTHORIZED_KEYS="$T/userkeys/ak" bash "$REPO/scripts/06-handover.sh" 2>&1); then
+  bad "handover stops when the box user's key file can't be read: exited 0" "$out"
+elif [[ $out == *"Handover done"* ]]; then
+  bad "handover stops when the box user's key file can't be read" "$out"
+else
+  ok "handover stops when the box user's key file can't be read"
+fi
+chmod 700 "$T/userkeys"
+# OpenSSH ends this options field at the second quote, so the line's key is
+# OTHERKEY: a parser that treats every backslash as an escape reads OPKEY.
+handover_fixture
+printf '%s\n' "command=\"a\\\\\" ssh-ed25519 $OP_BLOB op\" ssh-ed25519 $OTHER_BLOB c" >"$T/keys/user_ak"
+out=$(run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" 2>&1) || true
+if ! grep -qF "ssh-ed25519 $OTHER_BLOB c" "$T/keys/user_ak"; then
+  bad "handover reads an options field the way OpenSSH does" "$out"$'\n'"$(cat "$T/keys/user_ak")"
+else
+  ok "handover reads an options field the way OpenSSH does"
+fi
+handover_fixture
+mkdir -p "$T/locked"
+printf '%s\n' "$OPKEY" >"$T/locked/ak"
+chmod 000 "$T/locked"
+ln -sfn "$T/locked/ak" "$T/keys/linked_ak"
+if out=$(run STUB_UID=0 USER_AUTHORIZED_KEYS="$T/keys/linked_ak" bash "$REPO/scripts/06-handover.sh" 2>&1); then
+  bad "handover stops when the box user's key file is a link it can't follow: exited 0" "$out"
+else
+  ok "handover stops when the box user's key file is a link it can't follow"
+fi
+chmod 700 "$T/locked"
+rm -f "$T/keys/linked_ak"
+handover_fixture
+mkdir -p "$T/locked/ssh"
+printf '%s\n' "$OPKEY" >"$T/locked/ssh/ak"
+chmod 000 "$T/locked"
+ln -sfn "$T/locked/ssh" "$T/keys/linkdir"
+if out=$(run STUB_UID=0 USER_AUTHORIZED_KEYS="$T/keys/linkdir/ak" bash "$REPO/scripts/06-handover.sh" 2>&1) ||
+  [[ $out != *"cannot read $T/keys/linkdir/ak"* ]]; then
+  bad "handover stops when a directory on the way to the key file is a link it can't follow" "$out"
+else
+  ok "handover stops when a directory on the way to the key file is a link it can't follow"
+fi
+chmod 700 "$T/locked"
+rm -rf "$T/keys/linkdir" "$T/locked/ssh"
+handover_fixture
+ln -sfn "$T/nothing-here" "$T/keys/dangling_ak"
+if out=$(run STUB_UID=0 USER_AUTHORIZED_KEYS="$T/keys/dangling_ak" bash "$REPO/scripts/06-handover.sh" 2>&1) ||
+  [[ $out != *"cannot read $T/keys/dangling_ak"* ]]; then
+  bad "handover stops when the key file is a link to nothing" "$out"
+else
+  ok "handover stops when the key file is a link to nothing"
+fi
+rm -f "$T/keys/dangling_ak"
+handover_fixture
+printf '%s ssh-ed25519 %s\n' "$OTHERKEY" "$OP_BLOB" >"$T/keys/user_ak"
+out=$(run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" 2>&1) || true
+if ! grep -qF "$OTHER_BLOB" "$T/keys/user_ak"; then
+  bad "handover keeps a key whose comment holds the operator's key" "$out"
+else
+  ok "handover keeps a key whose comment holds the operator's key"
+fi
+
+handover_fixture
+rm -f "$T/state/closed"
+expect_refusal "handover refuses before a confirmed close" "the close has not been confirmed" STUB_UID=0 bash "$REPO/scripts/06-handover.sh"
+handover_fixture
+echo "PermitRootLogin yes" >"$T/sshd/d/50-image.conf"
+expect_refusal "handover refuses while sshd allows a root login, naming the file" "$T/sshd/d/50-image.conf" \
+  STUB_UID=0 STUB_SSHD_ROOT=yes bash "$REPO/scripts/06-handover.sh"
+handover_fixture
+echo "PasswordAuthentication yes" >"$T/sshd/d/50-image.conf"
+expect_refusal "handover refuses while sshd allows a password, naming the file" \
+  "allows passwordauthentication for root. The first file that sets it is $T/sshd/d/50-image.conf" \
+  STUB_UID=0 STUB_SSHD_PASSWORD=yes bash "$REPO/scripts/06-handover.sh"
+
+# ---- the lockdown's close ----------------------------------------------------
+
+lock_free() { flock -n "$T/run/close.lock" true 2>/dev/null; }
+wait_lock_free() {
+  for _ in $(seq 60); do
+    lock_free && return 0
+    sleep 0.25
+  done
+  return 1
+}
+close_fixture() {
+  rm -rf "$T/state" "$T/run" "$T/sshd/d"
+  mkdir -p "$T/sshd/d" "$T/state"
+  printf 'agent %s\n' "$OP_BLOB" >"$T/state/operator-grant"
+  : >"$LOG"
+}
+
+close_fixture
+# The second yes goes in only once the revert has run, which its ufw call shows.
+revert_ran() {
+  for _ in $(seq 40); do
+    grep -q '^ufw --force disable' "$LOG" && return 0
+    sleep 0.25
+  done
+}
+# The close's own status, not the pipeline's: the answer writer can fail too.
+out=$({ echo yes; revert_ran; echo yes; } | { run STUB_UID=0 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>&1; echo $? >"$T/close.rc"; }) || true
+rc=$(cat "$T/close.rc")
+wait_lock_free || true
+if [ "$rc" -eq 0 ]; then
+  bad "a yes after the revert has fired exits non-zero" "$out"
+elif [[ $out != *"Public SSH is open again"* ]]; then
+  bad "a yes after the revert has fired says public SSH is open again" "$out"
+elif [ -e "$T/state/closed" ]; then
+  bad "a yes after the revert has fired writes no marker" "$out"
+elif [ -e "$T/sshd/d/99-tailscale.conf" ] || ! grep -q '^ufw --force disable' "$LOG"; then
+  bad "the revert undid the close" "$(cat "$LOG")"
+else
+  ok "a yes after the revert has fired exits non-zero, says so and writes no marker"
+fi
+
+close_fixture
+out=$({ echo yes; echo no; } | run STUB_UID=0 REVERT_AFTER=8 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>&1) || true
+# Two yeses, so a close that wrongly went ahead would confirm and exit 0.
+if out2=$(printf 'yes\nyes\n' | run STUB_UID=0 REVERT_AFTER=8 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>&1); then
+  bad "a second close while a revert is armed refuses" "$out2"
+elif [[ $out2 != *"still armed"* ]]; then
+  bad "a second close while a revert is armed says why" "$out2"
+else
+  ok "a second close while a revert is armed refuses"
+fi
+mkdir -p "$T/state"
+touch "$T/state/closed"
+expect_refusal "a handover while a revert is armed refuses" "still armed" STUB_UID=0 bash "$REPO/scripts/06-handover.sh"
+wait_lock_free || bad "the armed revert released its lock after running"
+
+close_fixture
+out=$({ echo yes; sleep 5; } | { run STUB_UID=0 STUB_UFW_SLOW=1 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>&1; echo $? >"$T/close.rc"; }) || true
+rc=$(cat "$T/close.rc")
+wait_lock_free || true
+after_revert=$(sed -n '/^ufw --force disable/,$p' "$LOG" | grep -c '^ufw' || true)
+if [ "$rc" -eq 0 ] || [[ $out != *"Public SSH is open again"* ]]; then
+  bad "a revert that fires mid-close stops the close and says so" "$out"
+elif ! grep -q '^ufw --force disable' "$LOG" || [ "$after_revert" != 1 ]; then
+  bad "a revert that fires mid-close is the last to touch the firewall" "$(cat "$LOG")"
+else
+  ok "a revert that fires mid-close stops the close and is the last to touch the firewall"
+fi
+
+close_fixture
+out=$({ echo yes; echo no; } | run STUB_UID=0 STUB_UFW_DISABLE=1 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>&1) || true
+wait_lock_free || true
+if [[ $out != *"journalctl -t cloud-box"* ]]; then
+  bad "after a no, the close says where the revert's result goes" "$out"
+elif ! grep -q "^logger -t cloud-box The revert did not finish (turning ufw off)" "$LOG"; then
+  bad "after a no, a revert that fails says so in the journal" "$(cat "$LOG")"
+else
+  ok "after a no, the revert's result, a failure included, goes to the journal"
+fi
+
+# The close's stderr is a pipe that is full, or that nobody reads: the revert
+# still undoes the close, records it and lets go of the lock.
+for mode in full unread; do
+  close_fixture
+  mkfifo "$T/errpipe"
+  # A reader that holds the pipe open and never reads.
+  # shellcheck disable=SC2217 # sleep is meant not to read
+  sleep 30 <"$T/errpipe" &
+  holder=$!
+  { echo yes; sleep 4; } | run STUB_UID=0 STUB_UFW_SLOW=1 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close >"$T/close-$mode.out" 2>"$T/errpipe" &
+  close_pid=$!
+  for _ in $(seq 40); do
+    grep -q 'Auto-revert armed' "$T/close-$mode.out" 2>/dev/null && break
+    sleep 0.1
+  done
+  if [ "$mode" = full ]; then
+    # Written without blocking until the pipe refuses even one byte, whatever
+    # its capacity.
+    python3 -c 'import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
+for n in (4096, 1):
+    try:
+        while True:
+            os.write(fd, b"x" * n)
+    except BlockingIOError:
+        pass' "$T/errpipe"
+  else
+    kill "$holder" 2>/dev/null || true
+  fi
+  freed=
+  wait_lock_free && freed=1
+  if [ -z "$freed" ] || ! grep -q '^ufw --force disable' "$LOG" || ! grep -q '^logger -t cloud-box The revert has run' "$LOG"; then
+    bad "a revert whose close's stderr won't take output ($mode pipe) still undoes the close and finishes" "$(cat "$LOG")"
+  else
+    ok "a revert whose close's stderr won't take output ($mode pipe) still undoes the close and finishes"
+  fi
+  timeout 3 cat "$T/errpipe" >/dev/null 2>&1 || true
+  kill "$holder" 2>/dev/null || true
+  wait "$close_pid" 2>/dev/null || true
+  wait_lock_free || true
+  rm -f "$T/errpipe"
+done
+
+close_fixture
+mkfifo "$T/close-answers"
+run STUB_UID=0 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close <"$T/close-answers" >"$T/close1.out" 2>&1 &
+close_pid=$!
+exec 7>"$T/close-answers"
+echo yes >&7
+revert_ran
+wait_lock_free || true
+out2=$(echo no | run STUB_UID=0 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>&1) || true
+exec 7>&-
+wait "$close_pid" || true
+rm -f "$T/close-answers"
+if [[ $out2 == *"still armed"* ]] || [[ $out2 != *"Aborting."* ]]; then
+  bad "once the revert has run, a new close isn't refused while the first prompt is open" "$out2"
+else
+  ok "once the revert has run, a new close isn't refused while the first prompt is open"
+fi
+
+close_fixture
+printf '%s\n%s\n' "$OPKEY" "$OTHERKEY" >"$T/keys/root_ak"
+printf '%s\n%s\n' "$OPKEY" "$OTHERKEY" >"$T/keys/user_ak"
+out=$({ echo yes; echo yes; } | run STUB_UID=0 REVERT_AFTER=20 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>&1) && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [ ! -e "$T/state/closed" ]; then
+  bad "a timely yes confirms the close and writes the marker" "$out"
+elif [[ $out != *"ssh -S none agent@"* ]]; then
+  bad "the close asks for a connection that can't reuse an open one" "$out"
+elif ! out2=$(run STUB_UID=0 bash "$REPO/scripts/06-handover.sh" 2>&1); then
+  bad "a handover straight after a confirmed close is not refused" "$out2"
+else
+  ok "a timely yes writes the marker, and a handover straight after is not refused"
+fi
+if grep -q '^apt' "$LOG"; then
+  bad "the close runs no apt inside its revert window" "$(cat "$LOG")"
+else
+  ok "the close runs no apt inside its revert window"
+fi
+# The lock is free only once the revert job is gone, and only that job can revert.
+if ! lock_free || [ ! -e "$T/sshd/d/99-tailscale.conf" ] || grep -q '^ufw --force disable' "$LOG"; then
+  bad "a confirmed close is not reverted later" "$(cat "$LOG")"
+else
+  ok "a confirmed close is not reverted later"
+fi
+
+# ---- isolation ---------------------------------------------------------------
+
+AFTER=$(watched)
+if [ "$AFTER" = "$BEFORE" ]; then
+  ok "nothing outside the temporary directory changed"
+else
+  bad "nothing outside the temporary directory changed" "$(diff <(echo "$BEFORE") <(echo "$AFTER"))"
+fi
+
+echo
+echo "$pass passed, $fail failed"
+[ "$fail" -eq 0 ] || exit 1
