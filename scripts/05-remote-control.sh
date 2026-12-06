@@ -77,6 +77,19 @@ UNIT
 } >"$units/claude-rc@.service"
 systemctl --user daemon-reload
 
+# The command line the unit's ExecStart gives a server in <dir>.
+server_args() { # dir
+  local a="claude remote-control $flags --name $1"
+  [ ! -f "$conf/$1.json" ] || a+=" --settings $conf/$1.json"
+  printf '%s' "$a"
+}
+running_args() { # unit
+  local pid
+  pid=$(systemctl --user show -p MainPID --value "$1") || return
+  ps -ww -o args= -p "$pid" 2>/dev/null || true
+}
+restarting="settings changed – restarting its server. Its open sessions stop until each is next opened in the app, and a turn running now is lost"
+
 started=
 for i in "${!RC_DIRS[@]}"; do
   r=${RC_DIRS[$i]}
@@ -107,17 +120,15 @@ for i in "${!RC_DIRS[@]}"; do
   # compared on the running process itself. The agent it was started with is
   # recorded once it has started, and the record is dropped before the settings
   # file is rewritten, so a run that stopped before its restart still restarts.
-  want="claude remote-control $flags --name $r"
-  [ -z "$agent" ] || want+=" --settings $f"
+  want=$(server_args "$r")
   systemctl --user enable --quiet "$unit"
   if systemctl --user is-active --quiet "$unit"; then
-    pid=$(systemctl --user show -p MainPID --value "$unit")
-    have=$(ps -ww -o args= -p "$pid" 2>/dev/null || true)
+    have=$(running_args "$unit")
     if [ -z "$wrote" ] && [ "$have" = "$want" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$agent" ]; then
       echo "==> $r: running, unchanged"
       continue
     fi
-    echo "==> $r: settings changed – restarting its server. Its open sessions stop until each is next opened in the app, and a turn running now is lost"
+    echo "==> $r: $restarting"
     systemctl --user restart "$unit"
   else
     echo "==> $r: starting"
@@ -141,16 +152,12 @@ while read -r u _; do
   [ -d "$HOME/Workspace/$r" ] || continue
   unit="claude-rc@$r.service"
   systemctl --user is-active --quiet "$unit" || continue
-  want="claude remote-control $flags --name $r"
-  [ ! -f "$conf/$r.json" ] || want+=" --settings $conf/$r.json"
-  pid=$(systemctl --user show -p MainPID --value "$unit")
-  have=$(ps -ww -o args= -p "$pid" 2>/dev/null || true)
-  [ "$have" != "$want" ] || continue
+  [ "$(running_args "$unit")" != "$(server_args "$r")" ] || continue
   if [ "$RC_SPAWN" = worktree ] && ! git -C "$HOME/Workspace/$r" rev-parse --verify -q HEAD >/dev/null 2>&1; then
     echo "    note: claude-rc@$r keeps its earlier settings until its next start, where it fails: RC_SPAWN=worktree needs a git repository with a commit in ~/Workspace/$r. Make a first commit there and run this again, or remove it: systemctl --user disable --now claude-rc@$r"
     continue
   fi
-  echo "==> $r (not in RC_REPOS): settings changed – restarting its server. Its open sessions stop until each is next opened in the app, and a turn running now is lost"
+  echo "==> $r (not in RC_REPOS): $restarting"
   systemctl --user restart "$unit"
   restarted_strays+=("$r")
   started=1

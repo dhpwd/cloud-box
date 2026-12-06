@@ -156,7 +156,7 @@ stub loginctl 'echo "${STUB_LINGER:-yes}"'
 # A unit started or restarted is active from then on, unless STUB_DOWN is set,
 # $STUB_DIR/stays-down/<unit> exists, or it is a sync whose unit file names a
 # working directory that is missing. A unit reports it became active at
-# STUB_STARTED_AT, or now, and a main PID derived from its name.
+# STUB_STARTED_AT, or now, and its own name as its main PID.
 stub systemctl 'u=${!#}
 case " $* " in
   *" is-active "*) [ -z "${STUB_DOWN:-}" ] && { [ "${STUB_ACTIVE:-no}" = yes ] || [ -e "$STUB_DIR/active/$u" ]; } ;;
@@ -168,7 +168,7 @@ case " $* " in
     esac
     touch "$STUB_DIR/active/$u" ;;
   *" show "*ActiveEnterTimestamp*) echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
-  *" show "*) printf "%s" "$u" | cksum | cut -d" " -f1 ;;
+  *" show "*) echo "$u" ;;
   *list-units*)
     for e in ${STUB_RC_UNITS:-}; do
       case " $* " in *" --all "*) ;; *) [ "${e#*:}" = active ] || continue ;; esac
@@ -184,8 +184,7 @@ esac'
 # Put first on PATH for a 05-remote-control.sh run that waits for a start,
 # which has no setting to shorten its wait.
 mkdir -p "$T/nosleep"
-printf '#!/bin/bash\necho "sleep $*" >>"$STUB_LOG"\n' >"$T/nosleep/sleep"
-chmod +x "$T/nosleep/sleep"
+STUBS="$T/nosleep" stub sleep
 NO_SLEEP="PATH=$T/nosleep:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin"
 # Real git for everything but pull, which would reach a network or, from an
 # empty .git, a repository above the temporary directory.
@@ -542,7 +541,7 @@ rc_strays() {
 }
 unit_args() { # unit, the arguments ps prints for its main process
   mkdir -p "$T/ps"
-  printf '%s\n' "$2" >"$T/ps/$(printf '%s' "$1" | cksum | cut -d' ' -f1)"
+  printf '%s\n' "$2" >"$T/ps/$1"
 }
 rc_restart_line="settings changed – restarting its server. Its open sessions stop until each is next opened in the app, and a turn running now is lost"
 unit_calls() { # the start, restart and enable calls whose unit matches the pattern
