@@ -15,7 +15,7 @@ A step on the owner's laptop is run by the owner. When I build a box for you, I 
 
 ## Before you start
 
-**The server.** A Netcup VPS 2000 G12.5 (8 vCores, 16GB RAM, 256GB SSD), on a 1-month term, at about €31 a month including UK VAT (netcup.com, read 21/11/2026). Netcup installs Debian 13 minimal on it by default, so there is no image to pick at checkout. The image name, "Debian 13.8.0 BIOS amd64 (Minimal)", matters only for a reinstall: the delivered server boots BIOS, and the image install page also offers a UEFI version. Netcup provisions only after an advance payment approved with 3-D Secure: Customer Control Panel → Invoices → the card icon next to the invoice → approve in the bank app. Only an email asks for it. Once paid, the server can arrive within about 20 minutes.
+**The server.** A Netcup VPS 2000 G12.5 (8 vCores, 16GB RAM, 256GB SSD), on a 1-month term, at about €31 a month including UK VAT (netcup.com, read 21/11/2026). Netcup installs Debian 13 minimal on it by default, so there is no image to pick at checkout. The image name, "Debian 13.8.0 BIOS amd64 (Minimal)", matters only for a reinstall: the delivered server boots BIOS, and the image install page also offers a UEFI version. A reinstall replaces the emailed root password with the one the control panel shows at the install, and the host key with a new one. Use that password wherever the steps say the emailed one, and before step 1's first connection, read the new fingerprint in the console with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Netcup provisions only after an advance payment approved with 3-D Secure: Customer Control Panel → Invoices → the card icon next to the invoice → approve in the bank app. Only an email asks for it. Once paid, the server can arrive within about 20 minutes.
 
 **The SSH key.** The operator gives the owner their public key before the order. The owner pastes it if Netcup asks for one at any point, and tells the operator whether and where it asked. Netcup keeps SSH keys on the Server Control Panel's SSH Keys page, and a key saved there can be selected when an image is installed, which puts it on the server. Step 1 covers a server with the key and one without. The owner sends the operator the server's IP address, and the root password and ED25519 host key fingerprint from Netcup's delivery email. If the key isn't already on the server, the operator adds it once with `ssh-copy-id` and that password before the base build (step 1). In both cases the operator deletes the message once the key alone gets in. At the end of the call, after the handover, the owner sets a new root password in Netcup's Server Control Panel, which retires the emailed one.
 
@@ -43,7 +43,7 @@ Everything that differs between owners lives in one file, `box.env` at the repo 
 | `RC_REPOS`        | no                          | Which repos and vaults get a Remote Control server, each `<dir>` or `<dir>:<agent>`, where `<dir>` is a local dir from `REPOS` or `VAULTS`. Default: every repo in `REPOS`, then every vault, no agent                                |
 | `RC_SPAWN`        | no                          | `same-dir` (default): sessions work in the repo's checkout, with its dependencies and env files. `worktree`: each session gets a git worktree, so it is refused for a vault without git                                               |
 | `RC_CAPACITY`     | no                          | The most sessions one repo's server runs at once. Unset leaves Claude Code's own default                                                                                                                                              |
-| `BOX_HOSTNAME`    | no       | The box's hostname, which becomes its Tailscale name and the name the Claude apps show for it. Default: `cloud-box`. Lower-case letters, digits and hyphens. Set it before step 2. Changed later, also run `tailscale set --hostname=<name>` as root |
+| `BOX_HOSTNAME`    | no       | The box's hostname, which becomes its Tailscale name and the name the Claude apps show for it. Default: `cloud-box`. Lower-case letters, digits and hyphens. `01-base.sh` sets it and Tailscale takes it at step 2, so set it before step 1. Changed before step 2, run `01-base.sh` again. Changed later, run `01-base.sh` again, then `tailscale set --hostname=<name>` as root |
 
 Every script on the box checks the inputs before it does anything and stops, naming the input, if one is missing or wrong.
 
@@ -154,11 +154,17 @@ With `REPOS` empty it says there is nothing to clone and stops there. Otherwise 
 
 A repo's own tracked `.mcp.json` arrives with its clone. If it reads environment variables, the box needs them too.
 
-**On the Obsidian route,** after `03-repos.sh`, the operator runs the first `optional/obsidian-sync.sh` in their own box-user session: it installs the client and stops for the sign-in. The sign-in and the second run happen in a box-user session opened on the owner's laptop (`ssh <box user>@<box name>`), because Obsidian's client asks there for passwords only the owner types. Neither waits on install scripts `03-repos.sh` left for the owner to approve. The operator sends each command as a message, and the owner pastes it into that session. At each prompt for a password, the owner pauses the screen share and types it. Building your own box, you run all of it:
+**On the Obsidian route,** after `03-repos.sh`, the operator runs the first `optional/obsidian-sync.sh` in their own box-user session: on a box not yet signed in to Obsidian, it installs the client and stops for the sign-in. The sign-in and every run after it happen in a box-user session opened on the owner's laptop (`ssh <box user>@<box name>`), because Obsidian's client asks there for passwords only the owner types. None of it waits on install scripts `03-repos.sh` left for the owner to approve. The operator sends each command as a message, and the owner pastes it into that session, one block at a time: a command that asks for input reads a line pasted after it as its answer. At each prompt for a password, the owner pauses the screen share and types it. Building your own box, you run all of it:
 
 ```bash
 /opt/cloud-box/optional/obsidian-sync.sh    # operator's session: installs the client, then stops for the sign-in
+```
+
+```bash
 ob login                                    # owner's session: the owner types the Obsidian sign-in, screen share paused
+```
+
+```bash
 /opt/cloud-box/optional/obsidian-sync.sh    # owner's session: links each vault and starts its sync
 ```
 
@@ -322,7 +328,7 @@ The owner reaches the box over Tailscale SSH from any laptop signed in to their 
 
 After the handover, someone helping the owner has no access of their own. The owner shares their screen on a call, and the helper sends each command as a message for the owner to paste into Terminal, run over that route, or in the provider's console if Tailscale or SSH is the fault. The owner types their own passwords and codes.
 
-From root in the console, run a box-user step with `runuser`, such as restarting the Remote Control servers:
+From root in the console, run a box-user step with `runuser`, such as `05-remote-control.sh`, which starts any Remote Control server that isn't running and leaves a running, unchanged one alone:
 
 ```bash
 runuser -l <box user> -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) /opt/cloud-box/scripts/05-remote-control.sh'
@@ -396,7 +402,7 @@ ob logout                                                  # sign the box out of
 
 The box has one guard: it won't start a sync whose folder isn't there. An empty or half-filled folder in its place gets past that, and Sync then deletes the notes that aren't in it.
 
-- To move or remove a vault on the box, stop its sync and unlink it first, with the commands above. The notes in Obsidian stay as they are. Then change or take out its entry in `VAULTS` (and `RC_REPOS`, if that names it) in `box.env`, or the next run of `optional/obsidian-sync.sh` links it again
+- To move or remove a vault on the box, stop its sync and unlink it first, with the commands above. The notes in Obsidian stay as they are. Then change or take out its entry in `VAULTS` (and `RC_REPOS`, if that names it) in `box.env`, or the next run of `optional/obsidian-sync.sh` links it again. If it had a Remote Control server, stop that too: `systemctl --user disable --now claude-rc@<vault dir>.service`
 - If a folder has already gone missing, stop the sync of every vault affected before anything else. Don't put an empty folder in its place, and don't run `optional/obsidian-sync.sh`, which starts every vault's sync, until every file is back
 - Notes already deleted come back from Obsidian Sync's version history, or from the owner's own copy of the vault
 
