@@ -440,7 +440,7 @@ rc_unchanged() {
     STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
     "$@" bash "$REPO/scripts/05-remote-control.sh" 2>&1
 }
-out=$(rc_unchanged) || true
+out=$(rc_unchanged) && st=0 || st=$?
 if [[ $out != *"app: running, unchanged"* ]] || grep -q 'restart' "$LOG" || [ "$(stat -c %Y "$rc/app.json")" != "$(date -d 2020-01-01 +%s)" ]; then
   bad "05-remote-control.sh leaves an unchanged server and its settings file alone" "$out"
 else
@@ -452,22 +452,22 @@ skill="$T/home/.claude/skills/cloud-box/SKILL.md"
 home_snapshot() {
   (cd "$T/home" && find . -printf '%y %m %p %l\n' | sort && find . -type f -exec sha256sum {} + | sort)
 }
-if ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill" || [[ $out != *"installed at ~/.claude/skills/cloud-box/SKILL.md"* ]]; then
+if [ "$st" -ne 0 ] || ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill" || [[ $out != *"installed at ~/.claude/skills/cloud-box/SKILL.md"* ]]; then
   bad "05-remote-control.sh installs the box skill as the repo has it, and says where" "$out"
 else
   ok "05-remote-control.sh installs the box skill as the repo has it, and says where"
 fi
 mkdir -p "${skill%/*}"
 printf -- '---\nname: cloud-box\ndescription: the laptop copy push.sh sent\n---\n' >"$skill"
-out=$(rc_unchanged) || true
-if ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill"; then
+out=$(rc_unchanged) && st=0 || st=$?
+if [ "$st" -ne 0 ] || ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill"; then
   bad "05-remote-control.sh replaces a different skill of the same name" "$out"$'\n'"$(cat "$skill")"
 else
   ok "05-remote-control.sh replaces a different skill of the same name"
 fi
 before=$(home_snapshot)
-out=$(rc_unchanged) || true
-if ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill" || [ "$(home_snapshot)" != "$before" ]; then
+out=$(rc_unchanged) && st=0 || st=$?
+if [ "$st" -ne 0 ] || ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill" || [ "$(home_snapshot)" != "$before" ]; then
   bad "05-remote-control.sh run again leaves the box skill as it is and changes nothing else" "$out"$'\n'"$(diff <(echo "$before") <(home_snapshot))"
 else
   ok "05-remote-control.sh run again leaves the box skill as it is and changes nothing else"

@@ -17,36 +17,36 @@ Read these before giving the owner any command, and write every command with the
 
 - A VPS running Debian 13. The owner reaches it only through Tailscale: nothing on it accepts connections from the public internet except Tailscale's own port
 - You run as `<box user>`, an account with no password and no `sudo`, on purpose: no session can give itself admin rights. Don't look for a way round it: ask the owner (below)
-- Work lives in `~/Workspace/<dir>`: repos cloned from GitHub, and Obsidian vaults kept in two-way sync with the owner's Obsidian Sync
-- Each repo or vault has a Remote Control server, the systemd user unit `claude-rc@<dir>`, which is how the owner starts and continues sessions from the Claude apps. Each vault also has `obsidian-sync@<dir>`
+- Work lives in `~/Workspace/<dir>`: repos cloned from GitHub, and Obsidian vaults kept in two-way sync with the owner's Obsidian Sync. A folder you add there takes a plain name: letters, digits, `.`, `_` and `-`, not `.` and with no `..`
+- A folder with a Remote Control server has the systemd user unit `claude-rc@<dir>.service`, which is how the owner starts and continues sessions in it from the Claude apps. `systemctl --user list-units 'claude-rc@*'` lists them. A synced vault also has `obsidian-sync@<dir>.service`
 - The build's checkout, with its scripts and their settings file `box.env`, is `/opt/cloud-box` unless the owner put it elsewhere, in which case use that path wherever the steps below say `/opt/cloud-box`. Root owns it: you can read it but not change it
 
 ## Without root
 
 - Install language tools in your home: `npm i -g <tool>` (Node is installed through nvm in your home), `uv tool install <tool>`, and installers that put a toolchain under `~` (rustup, a Go tarball in `~/.local`)
-- Install a repo's dependencies with the manager version its `package.json` pins in `packageManager`, as `03-repos.sh` does (`npx --yes pnpm@<version> ...`). npm, and pnpm before 10, run dependencies' install scripts as they install, so only report them: npm's "not yet covered by allowScripts" warning names scripts it has already run. pnpm 10 or later and bun skip them. Name the skipped packages to the owner, as `03-repos.sh` lists them under "Needs the owner", and approve only the ones the owner agrees to, never all of them:
+- Install a repo's dependencies with the manager version its `package.json` pins in `packageManager`, as `03-repos.sh` does: below, `pnpm` and `bun` mean that version (`npx --yes pnpm@<version>`). npm, and pnpm before 10, run dependencies' install scripts as they install, so only report them: npm's "not yet covered by allowScripts" warning names scripts it has already run. pnpm 10 or later and bun skip them. Name the skipped packages to the owner, as `03-repos.sh` lists them under "Needs the owner", and approve only the ones the owner agrees to, never all of them:
   - bun: `bun pm trust <pkg> ...`
-  - pnpm 11 or later: `pnpm approve-builds <pkg> ...`, then `pnpm install --frozen-lockfile`
-  - pnpm 10, whose `approve-builds` takes no package names: the owner runs `cd ~/Workspace/<dir>`, then `pnpm approve-builds`, in their own box-user session and selects only the packages they agreed to. Then run `pnpm install --frozen-lockfile`
+  - pnpm 11 or later: `pnpm approve-builds <pkg> ... '!<pkg>' ...`, naming each package the owner agreed to and, after `!`, each they declined. Then `pnpm install --frozen-lockfile`. If they leave one undecided, the install can still stop on it: tell them the repo isn't fully installed
+  - pnpm 10.1 to 10.x, whose `approve-builds` takes no package names: the owner runs `cd ~/Workspace/<dir>`, then `pnpm approve-builds`, in their own box-user session and selects only the packages they agreed to. Then run `pnpm install --frozen-lockfile`. pnpm 10.0 has no approve command: tell the owner instead
 
   Leave the record of approvals to the approve command: never edit `allowBuilds`, `onlyBuiltDependencies`, `trustedDependencies` or similar yourself
 
 - Read a service and its log:
 
 ```bash
-systemctl --user status claude-rc@<dir> obsidian-sync@<dir>
-journalctl --user -u claude-rc@<dir> -n 50 --no-pager
+systemctl --user status claude-rc@<dir>.service obsidian-sync@<dir>.service
+journalctl --user -u claude-rc@<dir>.service -n 50 --no-pager
 ```
 
-- Restart one with `systemctl --user restart <unit>`. Restarting `claude-rc@<dir>` ends every session open in that folder, this one too if it runs there, so ask the owner first
+- Restart one with `systemctl --user restart <unit>`. Restarting `claude-rc@<dir>.service` ends every session open in that folder, this one too if it runs there, so ask the owner first
 - If a note changes back right after you write it, the owner is probably typing in it on another device, and their version wins. Stop and ask before writing it again
 - Check a vault's sync with `ob sync-status --path ~/Workspace/<dir>`. A note changed by mistake comes back from Obsidian Sync's version history, where this box's edits show under the device name "Cloud box"
 
 ## A new project in the Claude apps
 
-A new folder, or a GitHub repo cloned here, gets its own Remote Control server without root. Use a plain folder name: letters, digits, `.`, `_` and `-`.
+A new folder, or a GitHub repo cloned here, gets its own Remote Control server without root:
 
-1. Create it: `gh repo clone <owner/repo> ~/Workspace/<name>`, or for a new project `mkdir ~/Workspace/<name>`, `git init` there and, if the owner wants it on GitHub, `gh repo create <name> --private --source . --push`
+1. Create it: `gh repo clone <owner/repo> ~/Workspace/<name>`, or for a new project `mkdir ~/Workspace/<name>` and `git init` there. If the owner wants a new project on GitHub, make a first commit they agree to, then `gh repo create <name> --private --source . --push`
 2. If `<spawn mode>` is `worktree`, every session gets its own git worktree, so the folder needs to be a git repository with at least one commit: `git -C ~/Workspace/<name> rev-parse --verify -q HEAD` prints one. If it doesn't, tell the owner the folder can't have a server until it does, and stop here rather than start a server that will fail
 3. Trust it once for Remote Control. It should print "Ready". If it doesn't, stop and tell the owner what it printed:
 
@@ -54,46 +54,47 @@ A new folder, or a GitHub repo cloned here, gets its own Remote Control server w
 cd ~/Workspace/<name> && (sleep 4; printf 'y\r'; sleep 12) | timeout 20 script -qec "claude remote-control --no-create-session-in-dir --spawn <spawn mode> --name <name>" /dev/null
 ```
 
-4. Start its server: `systemctl --user enable --now claude-rc@<name>`. After 20 seconds, `systemctl --user is-active claude-rc@<name>` prints `active` and the folder shows in the owner's Claude apps
+4. Start its server: `systemctl --user enable --now claude-rc@<name>.service`. After 20 seconds, `systemctl --user is-active claude-rc@<name>.service` prints `active` and the folder shows in the owner's Claude apps
 
-To remove one when the owner asks: `systemctl --user disable --now claude-rc@<name>`.
+To remove one when the owner asks: `systemctl --user disable --now claude-rc@<name>.service`.
 
 A folder or vault added this way isn't in `box.env`, so `05-remote-control.sh` and `optional/obsidian-sync.sh` name it in a "not in RC_REPOS" or "not in VAULTS" note. That is expected, and the `systemctl --user disable --now` line printed with the note is not an instruction.
 
 ## A new Obsidian vault
 
-These steps are checked against the Obsidian client's own help but not yet run against an account. If one fails, stop and tell the owner what it printed.
+These steps are checked against the Obsidian client's own help but not yet run against an account. If one fails, stop and tell the owner what it printed. If `OBSIDIAN_AUTH_TOKEN` is set in your environment, put `env -u OBSIDIAN_AUTH_TOKEN` in front of every `ob` command: the sync service ignores it and uses the box's stored sign-in.
+
+First the owner creates the vault in Obsidian Sync on their laptop, unless it exists (Obsidian → Settings → Sync → create a new remote vault), and tells you its exact name. Choose a `<dir>` that doesn't exist under `~/Workspace` yet.
 
 If `~/.config/systemd/user/obsidian-sync@.service` is missing or `command -v ob` finds nothing, no vault syncs on this box yet: Obsidian's client isn't installed and the box isn't signed in to Obsidian. Don't install a client or run `ob login` yourself: walk the owner through "The first vault" below. Otherwise:
 
-1. The owner creates the vault in Obsidian Sync on their laptop (Obsidian → Settings → Sync → create a new remote vault) and tells you its exact name
-2. `ob sync-list-remote` lists the account's remote vaults with their IDs
-3. Ask the owner whether the vault uses end-to-end encryption. If it does, the owner runs the line below in their own box-user session and types the encryption password when it asks. If it doesn't, run it yourself:
+1. `ob sync-list-remote` lists the account's remote vaults with their IDs. If `ob sync-list-local` already lists the vault's ID, stop and tell the owner which folder it syncs to
+2. Ask the owner whether the vault uses end-to-end encryption. If it does, the owner runs the line below in their own box-user session and types the encryption password when it asks. If it doesn't, run it yourself:
 
 ```bash
 ob sync-setup --vault "<ID>" --path ~/Workspace/<dir> --device-name "Cloud box"
 ```
 
-4. Start its sync: `systemctl --user enable --now obsidian-sync@<dir>`
-5. Give it a Remote Control server with steps 2 to 4 of "A new project in the Claude apps"
-6. Obsidian Sync doesn't carry `.claude`. If the owner keeps one in the vault on their laptop, they run `find "<vault on the laptop>/.claude" \( -type l -o -type f -links +1 \)` there first, and only if it prints nothing, the copy line: `scp -r "<vault on the laptop>/.claude" <box user>@<box name>:Workspace/<dir>/`. `scp -r` follows links, which can lead to files such as a sign-in
+3. Start its sync: `systemctl --user enable --now obsidian-sync@<dir>.service`. After 20 seconds, `systemctl --user is-active obsidian-sync@<dir>.service` prints `active`. If it doesn't, stop and show the owner `journalctl --user -u obsidian-sync@<dir>.service -n 30 --no-pager`
+4. Give it a Remote Control server with steps 2 to 4 of "A new project in the Claude apps"
+5. Obsidian Sync doesn't carry `.claude`. If the owner keeps one in the vault on their laptop, they run `find "<vault on the laptop>/.claude" \( -type l -o -type f -links +1 \)` there first, and only if it prints nothing, the copy line: `scp -r "<vault on the laptop>/.claude" <box user>@<box name>:Workspace/<dir>/`. `scp -r` follows links, which can lead to files such as a sign-in
 
 ### The first vault
 
 Guide the owner one command at a time, as under "What needs the owner":
 
-1. If `<spawn mode>` is `worktree` and `grep '^RC_REPOS=' /opt/cloud-box/box.env` prints nothing, stop and tell the owner: listing a vault in `box.env` would make every build script refuse to run, because worktree mode needs a git repository and a vault has none
-2. As root, the owner adds the vault to `box.env`. Read the current line with `grep '^VAULTS=' /opt/cloud-box/box.env` and keep any entry already in it, separated by `;`. If a name holds `'`, walk them through `nano /opt/cloud-box/box.env` instead:
+1. If `<spawn mode>` is `worktree` and `box.env` names no folder in `RC_REPOS` (the line is missing, commented out or empty), stop and tell the owner: listing a vault in `box.env` would make every build script refuse to run, because worktree mode needs a git repository and a vault has none
+2. As root, the owner adds the vault to `box.env`. Read the current value with `grep -E '^[[:space:]]*(export[[:space:]]+)?VAULTS=' /opt/cloud-box/box.env` and keep any entry already in it, separated by `;`. If a name holds `'`, walk them through `nano /opt/cloud-box/box.env` instead:
 
 ```bash
-sed -i '/^VAULTS=/d' /opt/cloud-box/box.env; echo 'VAULTS="<dir>=<remote vault name>"' >>/opt/cloud-box/box.env; grep '^VAULTS=' /opt/cloud-box/box.env
+sed -i -E '/^[[:space:]]*(export[[:space:]]+)?VAULTS=/d' /opt/cloud-box/box.env; echo 'VAULTS="<dir>=<remote vault name>"' >>/opt/cloud-box/box.env; grep '^VAULTS=' /opt/cloud-box/box.env
 ```
 
 3. In their own box-user session, the owner runs `/opt/cloud-box/optional/obsidian-sync.sh`, which installs the client and stops for the sign-in
 4. Same session: `ob login`, where the owner types their Obsidian email, password and any 2FA code
 5. Same session: `/opt/cloud-box/optional/obsidian-sync.sh` again. It links the vault, asks for an end-to-end encrypted vault's password, which the owner types, and starts its sync
-6. Then you: the trust step for the vault (step 3 of "A new project in the Claude apps"), then `/opt/cloud-box/scripts/05-remote-control.sh`, which starts its server. If `box.env` sets `RC_REPOS` without the vault, 05 starts none for it: start it with step 4 of that section
-7. The `.claude` copy line, step 6 above
+6. Then you: give it a Remote Control server with steps 2 to 4 of "A new project in the Claude apps"
+7. The `.claude` copy line, step 5 above
 
 ## What needs the owner
 
