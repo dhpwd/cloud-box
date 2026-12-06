@@ -39,6 +39,10 @@ for r in "${RC_DIRS[@]}"; do
   die "$HOME/Workspace/$r is missing – run $step first"
 done
 
+# The box skill, as the build has it: it replaces one of the same name that
+# push.sh copied from the laptop.
+install -D -m 0644 "$CLOUD_BOX_DIR/skills/cloud-box/SKILL.md" "$HOME/.claude/skills/cloud-box/SKILL.md"
+
 conf="$HOME/.config/claude-rc"
 units="$HOME/.config/systemd/user"
 mkdir -p "$conf" "$units"
@@ -179,4 +183,5 @@ In the Claude app: Code → new session → pick the box's environment for the r
 A server opens one session in its repo the first time it starts. Ending those
 in the app frees their memory (README, step 8).
 Logs: journalctl --user -u claude-rc@<repo> -f
+The box skill is installed at ~/.claude/skills/cloud-box/SKILL.md.
 MSG
