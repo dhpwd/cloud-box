@@ -47,6 +47,7 @@ pre-commit init-templatedir "$HOME/.git-template" >/dev/null
 
 failed=()
 review=()
+bun_workspaces=()
 blocked=()
 ran=()
 
@@ -68,8 +69,10 @@ install_node() {
   log=$(mktemp)
   (cd "$path" && "${run[@]}" "${args[@]}") 2>&1 | tee "$log" || rc=$?
   # pnpm 12 exits non-zero when it skipped build scripts, and on a re-run it
-  # does so without rewriting its inventory.
-  [ "$pm" != pnpm ] || [ "$rc" -eq 0 ] || ! grep -q ERR_PNPM_IGNORED_BUILDS "$log" || ignored_err=1
+  # does so without rewriting its inventory. Only the last error code is the
+  # install's own: a pnpm that a lifecycle script runs prints its codes first.
+  [ "$pm" != pnpm ] || [ "$rc" -eq 0 ] ||
+    [ "$(grep -oE 'ERR_PNPM_[A-Z_]+|ELIFECYCLE' "$log" | tail -1)" != ERR_PNPM_IGNORED_BUILDS ] || ignored_err=1
   case $pm in
     npm)
       if [ "$rc" -eq 0 ]; then
@@ -85,32 +88,44 @@ install_node() {
         # its own configuration names: JSON from pnpm 11, YAML before. A
         # successful install that changed nothing leaves the last one in
         # place, but after a failure only one this install wrote says why.
-        mods=$( (cd "$path" && "${run[@]}" config get modules-dir) 2>/dev/null || true)
-        [ -n "$mods" ] && [ "$mods" != undefined ] || mods=node_modules
-        inv="$path/$mods/.modules.yaml"
+        # A failed lookup isn't read as the default: the inventory it would
+        # point to may be one the repo no longer uses.
         approve="${run[*]} approve-builds, then ${run[*]} install --frozen-lockfile"
-        if [ ! -f "$inv" ] || { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ] && [ ! "$inv" -nt "$stamp" ]; }; then
-          { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ]; } || skipped="unknown, as there is no $mods/.modules.yaml: run ${run[*]} ignored-builds in the repo"
-        elif ! skipped=$(jq -r '(.ignoredBuilds // []) | join(", ")' "$inv" 2>/dev/null); then
-          # 4: only a block list, an empty flow list or no key is read as YAML.
-          if ! grep -q '^layoutVersion:' "$inv" || grep -Eq '^ignoredBuilds:[[:space:]]*[^[:space:][]' "$inv" ||
-            { grep -Eq '^ignoredBuilds:[[:space:]]*\[' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; }; then
-            skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
-          else
-            skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g')
+        if ! mods=$( (cd "$path" && "${run[@]}" config get modules-dir) 2>/dev/null); then
+          { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ]; } || skipped="unknown, as ${run[*]} config get modules-dir failed: run ${run[*]} ignored-builds in the repo"
+        else
+          [ -n "$mods" ] && [ "$mods" != undefined ] || mods=node_modules
+          case $mods in /*) inv="$mods/.modules.yaml" ;; *) inv="$path/$mods/.modules.yaml" ;; esac
+          if [ ! -f "$inv" ] || { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ] && [ ! "$inv" -nt "$stamp" ]; }; then
+            { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ]; } || skipped="unknown, as there is no $mods/.modules.yaml: run ${run[*]} ignored-builds in the repo"
+          elif ! skipped=$(jq -er '(.ignoredBuilds // []) | join(", ")' "$inv" 2>/dev/null); then
+            # Read as YAML only from a block list, an empty flow list or no
+            # key. Anything else under the key leaves the list unknown.
+            if ! grep -q '^layoutVersion:' "$inv" || grep -Eq '^ignoredBuilds:[[:space:]]*[^[:space:][]' "$inv" ||
+              { grep -Eq '^ignoredBuilds:[[:space:]]*\[' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; }; then
+              skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
+            else
+              skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g')
+              if [ -z "$skipped" ] && grep -q '^ignoredBuilds:' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; then
+                skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
+              fi
+            fi
           fi
         fi
       fi ;;
     bun)
       approve="${run[*]} pm trust <pkg>"
-      if [ "$rc" -ne 0 ]; then
-        :
-      elif jq -e 'has("workspaces")' "$path/package.json" >/dev/null 2>&1; then
-        skipped="unknown, as bun lists no skipped install scripts for workspaces' dependencies: check by hand that each workspace's dependencies with an install script (native modules, engines) built"
-      elif list=$(cd "$path" && "${run[@]}" pm untrusted 2>/dev/null); then
-        skipped=$(sed -n 's#^\./node_modules/\(.*\) @\(.*\)$#\1@\2#p' <<<"$list" | paste -sd, - | sed 's/,/, /g')
-      else
-        skipped="unknown, as ${run[*]} pm untrusted failed: run it in the repo"
+      if [ "$rc" -eq 0 ]; then
+        # bun lists the root's dependencies whose scripts it skipped, but none
+        # of a workspace package's, so those are left to the owner to check.
+        if jq -e 'has("workspaces")' "$path/package.json" >/dev/null 2>&1; then
+          bun_workspaces+=("$dir (bun): check by hand that each workspace's dependencies with an install script (native modules, engines) built, and approve the ones the owner trusts with: $approve")
+        fi
+        if list=$(cd "$path" && "${run[@]}" pm untrusted 2>/dev/null); then
+          skipped=$(sed -n 's#^\./node_modules/\(.*\) @\(.*\)$#\1@\2#p' <<<"$list" | paste -sd, - | sed 's/,/, /g')
+        else
+          skipped="unknown, as ${run[*]} pm untrusted failed: run it in the repo"
+        fi
       fi ;;
   esac
   if [ -n "$ignored_err" ]; then
@@ -171,6 +186,12 @@ if [ ${#review[@]} -gt 0 ]; then
   echo "==> Review: no lockfile this script recognises (bun, pnpm, npm, uv). Confirm"
   echo "    nothing needs installing, or install it by hand:"
   printf '    %s\n' "${review[@]}"
+fi
+
+if [ ${#bun_workspaces[@]} -gt 0 ]; then
+  echo
+  echo "==> Review: bun can't list the install scripts it skipped in a workspace's packages:"
+  printf '    %s\n' "${bun_workspaces[@]}"
 fi
 
 if [ ${#ran[@]} -gt 0 ]; then

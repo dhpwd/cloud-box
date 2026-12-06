@@ -80,10 +80,12 @@ CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 TOP_FILES = ["CLAUDE.md", "settings.json", "keybindings.json"]
 TOP_DIRS = ["skills", "agents", "commands", "rules", "output-styles", "hooks"]
 SKIP = {".DS_Store", ".git", "node_modules", "__pycache__"}
-# Claude Code writes these itself, on the box as on the laptop.
+# Written on the box itself: by Claude Code, as on the laptop, or by
+# 05-remote-control.sh.
 NOT_COPIED = {
     "skills/synced": "claude.ai's synced skills, which Claude Code on the box fetches itself",
     "skills/.trash": "Claude Code's deleted skills",
+    "skills/cloud-box": "the box skill, which 05-remote-control.sh installs",
 }
 # The paths under ~/Workspace the copied files name that exist on the box,
 # read from the box before the report: those load there too.
@@ -152,8 +154,10 @@ FORBIDDEN_DIRS = [(ident(d), why) for d, why in [
 
 
 def forbidden(rp):
-    if ident(rp) in FORBIDDEN_FILES:
-        return FORBIDDEN_FILES[ident(rp)]
+    # Looked up once: the file can be replaced between two looks.
+    why = FORBIDDEN_FILES.get(ident(rp))
+    if why:
+        return why
     # By name too, where the path resolves, for a backup written after the
     # listing above.
     if ident(os.path.dirname(rp)) == ident(HOME) and os.path.basename(rp).lower().startswith(".claude.json.backup"):
@@ -332,6 +336,10 @@ def archive():
 
 IMPORT = re.compile(r"(?<![\w.@])@((?:~|\$HOME|\$\{HOME\}|\.{1,2})?/[^\s'\"`)\]>,;]+|[^\s'\"`)\]>,;@]+\.md)")
 HOMEPATH = re.compile(r"(?:~|\$HOME|\$\{HOME\})/[^\s'\"`)\]>,;:*]+")
+# A placeholder, such as ~/Workspace/<repo> or {skills}, names no real path.
+PLACEHOLDER = re.compile(r"[<{}$]")
+HOME_PREFIX = re.compile(r"^(?:~|\$HOME|\$\{HOME\})/")
+USERS = re.compile(r"(?:/Users/|%s/)(?![<{$])" % re.escape(HOME))
 
 
 def landed(path, names):
@@ -354,6 +362,8 @@ def references(name, text, names):
     hits = [(m.group(0), m.group(1)) for m in IMPORT.finditer(text)]
     hits += [(m.group(0), m.group(0)) for m in HOMEPATH.finditer(text)]
     for shown_as, path in hits:
+        if PLACEHOLDER.search(HOME_PREFIX.sub("", path)):
+            continue
         target = os.path.normpath(expand(path, base))
         if not landed(target, names):
             yield shown_as, target
@@ -392,7 +402,7 @@ def report():
     names = approved()
     users, outside = [], []
     for name, text in staged_texts(names):
-        if "/Users/" in text or HOME + "/" in text:
+        if USERS.search(text):
             users.append(name)
         found, seen = [], set()
         for shown_as, target in references(name, text, names):

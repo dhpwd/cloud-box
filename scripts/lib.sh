@@ -23,7 +23,6 @@ APT_CONF_D=${APT_CONF_D:-/etc/apt/apt.conf.d}
 HOSTS_FILE=${HOSTS_FILE:-/etc/hosts}
 
 HANDED_OVER_MARKER="$CLOUD_BOX_STATE_DIR/handed-over"
-# shellcheck disable=SC2034 # read by the scripts that source this
 CLOSED_MARKER="$CLOUD_BOX_STATE_DIR/closed"
 CLOSE_LOCK="$CLOUD_BOX_RUN_DIR/close.lock"
 KEYS_LOCK="$CLOUD_BOX_RUN_DIR/keys.lock"
@@ -469,8 +468,6 @@ take_keys_lock() {
   flock -w 60 8 || die "another 01-base.sh or 06-handover.sh is changing the operator's key. Let it finish, then run this again"
 }
 
-# The handover removes the key the base granted, so the grant is recorded
-# where only root can change it.
 # Tailscale's name for the box and the name the Claude apps show for it both
 # come from the hostname, so it is set before Tailscale comes up. Debian maps
 # the machine's own name to 127.0.1.1.
@@ -492,6 +489,20 @@ write_auto_reboot() {
     'Unattended-Upgrade::Automatic-Reboot-Time "04:00";' >"$APT_CONF_D/52cloud-box-reboot"
 }
 
+# 01-base.sh's last line. The base can run again after the lockdown or the
+# handover, when the README's next step is already done.
+print_base_done() {
+  if [ -e "$HANDED_OVER_MARKER" ]; then
+    echo "==> Done. The base is up to date. This box has been handed over, so nothing comes next"
+  elif [ -e "$CLOSED_MARKER" ]; then
+    echo "==> Done. The base is up to date. The lockdown has closed public SSH. Next: 06-handover.sh if the box is for someone else, otherwise nothing"
+  else
+    echo "==> Done. Next: 02-tailscale-lockdown.sh up"
+  fi
+}
+
+# The handover removes the key the base granted, so the grant is recorded
+# where only root can change it.
 grant_operator_key() {
   local file line
   file=$(user_authorized_keys)

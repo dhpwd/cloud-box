@@ -77,14 +77,23 @@ case $1 in
     printf "{\"encryptionKey\": \"key-of-%s\"}\n" "$pw" >"$HOME/.config/obsidian-headless/sync/$id/config.json"
     printf "%s" "$path" >"$st/links/$id" ;;
 esac'
-stub pnpm 'm=$(sed -n "s/^modules-dir=//p" .npmrc 2>/dev/null)
-if [ "$1 $2 $3" = "config get modules-dir" ]; then echo "${m:-undefined}"; exit 0; fi
+# As pnpm 12 does, the modules folder comes from pnpm-workspace.yaml's
+# modulesDir, as written, and modules-dir in .npmrc is ignored. With
+# STUB_PNPM_NESTED, a pnpm that a postinstall script runs prints its skipped
+# builds before the install itself fails.
+stub pnpm 'm=$(sed -n "s/^modulesDir:[[:space:]]*//p" pnpm-workspace.yaml 2>/dev/null)
+if [ "$1 $2 $3" = "config get modules-dir" ]; then [ -z "${STUB_PNPM_CONFIG_FAIL:-}" ] || exit 1; echo "${m:-undefined}"; exit 0; fi
 [ "$1" = install ] || exit 0
 [ -z "${STUB_PNPM_FAIL:-}" ] || exit 1
 [ -z "${STUB_PNPM_NOOP:-}" ] || { echo "Already up to date"; exit 0; }
 [ -z "${STUB_PNPM_IGNORED_AGAIN:-}" ] || { echo "Error: ERR_PNPM_IGNORED_BUILDS"; exit 1; }
 m=${m:-node_modules}
 mkdir -p "$m"
+if [ -n "${STUB_PNPM_NESTED:-}" ]; then
+  echo "{}" >"$m/.modules.yaml"
+  printf ". postinstall: Error: ERR_PNPM_IGNORED_BUILDS\nError: ERR_PNPM_EXECUTOR_LIFECYCLE_SCRIPT_FAILED\n"
+  exit 1
+fi
 if [ -n "${STUB_PNPM_YAML:-}" ]; then
   printf "layoutVersion: 5\nignoredBuilds:\n  - %s\nincluded:\n  dependencies: true\n" "$STUB_PNPM_YAML" >"$m/.modules.yaml"
   exit 0
@@ -1027,33 +1036,89 @@ if out=$(repos STUB_PNPM_FAIL=1) || [[ $out != *"app: pnpm install --frozen-lock
 else
   ok "03-repos.sh reports a failed pnpm install as failed, not from an older inventory"
 fi
+repo_fixture app pnpm-lock.yaml
+if out=$(repos STUB_PNPM_NESTED=1) || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]]; then
+  bad "03-repos.sh reports a pnpm install as failed when only a nested pnpm skipped builds" "$out"
+else
+  ok "03-repos.sh reports a pnpm install as failed when only a nested pnpm skipped builds"
+fi
+repo_fixture app pnpm-lock.yaml
+printf 'modulesDir: %s\n' "$T/home/pnpm-modules" >"$T/home/Workspace/app/pnpm-workspace.yaml"
+out=$(repos) && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out != *"==> Done"* ]] || [ "$(cat "$T/home/pnpm-modules/.modules.yaml" 2>&1)" != "{}" ]; then
+  bad "03-repos.sh reads the inventory in an absolute modules folder" "$out"
+else
+  ok "03-repos.sh reads the inventory in an absolute modules folder"
+fi
+# Inventories pnpm doesn't write: empty, a YAML flow list on the line after the
+# key, and one cut off part-way, which is neither JSON nor pnpm's YAML.
+for inv in empty next-line cut-off; do
+  repo_fixture app pnpm-lock.yaml
+  mkdir -p "$T/home/Workspace/app/node_modules"
+  f="$T/home/Workspace/app/node_modules/.modules.yaml"
+  case $inv in
+    empty) : >"$f" ;;
+    next-line) printf 'layoutVersion: 5\nignoredBuilds:\n  [sharp]\n' >"$f" ;;
+    cut-off) printf '{"ignoredBuilds": ["sharp@0.33.0"' >"$f" ;;
+  esac
+  out=$(repos STUB_PNPM_NOOP=1) && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): unknown, as node_modules/.modules.yaml couldn't be read"* ]] || [[ $out == *"==> Done"* ]]; then
+    bad "03-repos.sh reports an inventory it can't read as unknown ($inv)" "$out"
+  else
+    ok "03-repos.sh reports an inventory it can't read as unknown ($inv)"
+  fi
+done
+# A failed lookup could point at an inventory the repo no longer uses.
+repo_fixture app pnpm-lock.yaml
+mkdir -p "$T/home/Workspace/app/node_modules"
+echo '{}' >"$T/home/Workspace/app/node_modules/.modules.yaml"
+out=$(repos STUB_PNPM_NOOP=1 STUB_PNPM_CONFIG_FAIL=1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): unknown, as pnpm config get modules-dir failed"* ]] || [[ $out == *"==> Done"* ]]; then
+  bad "03-repos.sh reports the skipped builds as unknown when pnpm's modules folder can't be looked up" "$out"
+else
+  ok "03-repos.sh reports the skipped builds as unknown when pnpm's modules folder can't be looked up"
+fi
+BUN_WS_REVIEW="==> Review: bun can't list the install scripts it skipped in a workspace's packages:"$'\n'"    app (bun): check by hand that each workspace's dependencies with an install script (native modules, engines) built, and approve the ones the owner trusts with: bun pm trust <pkg>"
+repo_fixture app bun.lock '{"workspaces": ["packages/*"]}'
+out=$(repos) && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out != *"$BUN_WS_REVIEW"* ]] || [[ $out != *"==> Done"* ]] || [[ $out == *"Needs the owner"* ]] ||
+  ! grep -q '^bun pm untrusted' "$LOG"; then
+  bad "03-repos.sh finishes a bun workspace with nothing listed, with a line to check it by hand" "$out"
+else
+  ok "03-repos.sh finishes a bun workspace with nothing listed, with a line to check it by hand"
+fi
 # What was skipped needs the owner, with the repo's pinned manager's command.
 for case in pnpm pnpm-pinned pnpm-modules-dir pnpm-yaml bun bun-pinned bun-workspace; do
+  missing=
   case $case in
     pnpm) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0 sharp@0.33.0') && rc=0 || rc=$?
       want="app (pnpm): esbuild@0.25.0, sharp@0.33.0. Approve the ones the owner trusts with: pnpm approve-builds, then pnpm install --frozen-lockfile" ;;
     pnpm-pinned) repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@12.2.0"}'
       out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0') && rc=0 || rc=$?
       want="app (pnpm): esbuild@0.25.0. Approve the ones the owner trusts with: npx --yes pnpm@12.2.0 approve-builds, then npx --yes pnpm@12.2.0 install --frozen-lockfile" ;;
-    pnpm-modules-dir) repo_fixture app pnpm-lock.yaml
-      echo "modules-dir=vendor" >"$T/home/Workspace/app/.npmrc"
+    pnpm-modules-dir) repo_fixture app pnpm-lock.yaml '{"packageManager": "pnpm@12.2.0"}'
+      echo "modulesDir: vendor" >"$T/home/Workspace/app/pnpm-workspace.yaml"
+      echo "modules-dir=elsewhere" >"$T/home/Workspace/app/.npmrc"
       out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0') && rc=0 || rc=$?
+      grep -qx 'npx --yes pnpm@12.2.0 config get modules-dir' "$LOG" || missing="config get not run with the pinned pnpm"
       want="app (pnpm): esbuild@0.25.0. Approve" ;;
     pnpm-yaml) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_YAML='esbuild@0.25.0') && rc=0 || rc=$?
       want="app (pnpm): esbuild@0.25.0. Approve" ;;
     bun-pinned) repo_fixture app bun.lock '{"packageManager": "bun@1.4.2"}'
       out=$(repos STUB_BUN_UNTRUSTED=$'./node_modules/core-js @3.40.0\n » [postinstall]: node x') && rc=0 || rc=$?
-      grep -q '^npx --yes bun@1.4.2 pm untrusted' "$LOG" || out="pm untrusted not run with the pinned bun"$'\n'"$out"
+      grep -q '^npx --yes bun@1.4.2 pm untrusted' "$LOG" || missing="pm untrusted not run with the pinned bun"
       want="app (bun): core-js@3.40.0. Approve the ones the owner trusts with: npx --yes bun@1.4.2 pm trust <pkg>" ;;
     bun) repo_fixture app bun.lock; out=$(repos STUB_BUN_UNTRUSTED=$'bun pm untrusted v1.4.2\n\n./node_modules/core-js @3.40.0\n » [postinstall]: node x\n\n./node_modules/protobufjs @7.4.0\n » [postinstall]: node y') && rc=0 || rc=$?
       want="app (bun): core-js@3.40.0, protobufjs@7.4.0. Approve the ones the owner trusts with: bun pm trust <pkg>" ;;
-    bun-workspace) repo_fixture app bun.lock '{"workspaces": ["packages/*"]}'; out=$(repos) && rc=0 || rc=$?
-      want="app (bun): unknown, as bun lists no skipped install scripts for workspaces' dependencies" ;;
+    bun-workspace) repo_fixture app bun.lock '{"workspaces": ["packages/*"]}'
+      out=$(repos STUB_BUN_UNTRUSTED=$'./node_modules/core-js @3.40.0\n » [postinstall]: node x') && rc=0 || rc=$?
+      [[ $out == *"$BUN_WS_REVIEW"* ]] || missing="no line to check the workspaces' packages by hand"
+      want="app (bun): core-js@3.40.0. Approve the ones the owner trusts with: bun pm trust <pkg>" ;;
   esac
   if [ "$rc" -eq 0 ] || [[ $out != *"==> Needs the owner"*"$want"* ]] || [[ $out == *"==> Done"* ]] || [[ $out == *"Fix these"* ]] ||
-    [[ $out == "pm untrusted not run"* ]] ||
+    [ -n "$missing" ] ||
     grep -qE 'install-scripts approve|approve-builds|pm trust' "$LOG"; then
-    bad "03-repos.sh lists the install scripts $case skipped for the owner, approves none and doesn't report success" "$out"
+    bad "03-repos.sh lists the install scripts $case skipped for the owner, approves none and doesn't report success" "$missing"$'\n'"$out"
   else
     ok "03-repos.sh lists the install scripts $case skipped for the owner, approves none and doesn't report success"
   fi
@@ -1254,6 +1319,98 @@ if [ -z "$c" ] || tar -tf "$T/ssh/$c.in" 2>/dev/null | grep -q '^skills/\.trash'
   bad "push.sh leaves out a skills/.trash Claude Code creates while it runs" "$out"
 else
   ok "push.sh leaves out a skills/.trash Claude Code creates while it runs"
+fi
+
+# The .trash push.sh saw at startup, renamed while it runs, has another path
+# but the identity push.sh saved.
+push_fixture
+mkdir -p "$T/home/.claude/skills/.trash/old"
+echo "deleted" >"$T/home/.claude/skills/.trash/old/SKILL.md"
+rm "$T/home/.claude.json"
+mkfifo "$T/home/.claude.json"
+(
+  exec 7>"$T/home/.claude.json"
+  mv "$T/home/.claude/skills/.trash" "$T/home/.claude/skills/renamed"
+  mkdir -p "$T/home/.claude/skills/.trash/late"
+  echo "deleted late" >"$T/home/.claude/skills/.trash/late/SKILL.md"
+  echo '{}' >&7
+  exec 7>&-
+  rm -f "$T/home/.claude.json"
+  echo '{}' >"$T/home/.claude.json"
+) &
+writer=$!
+out=$(printf 'yes\n' | run timeout 30 bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+kill "$writer" 2>/dev/null || true
+wait "$writer" || true
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ] || grep -qE '^skills/(\.trash|renamed)' <<<"$members" ||
+  [[ $out != *"skills/.trash: points into Claude Code's deleted skills"* ]] || [[ $out != *"skills/renamed: points into Claude Code's deleted skills"* ]]; then
+  bad "push.sh leaves out a skills/.trash renamed while it runs, and the new one" "$out"$'\n'"$members"
+else
+  ok "push.sh leaves out a skills/.trash renamed while it runs, and the new one"
+fi
+
+# A file left out by identity can go between two looks at it, as the pipe
+# these tests use for ~/.claude.json does. push.sh's Python is run here with a
+# stat that reports ~/.claude.json gone after the check's first look.
+push_fixture
+PUSH_PY=$(awk '/^PYEOF$/ { f = 0 } f; /<<.PYEOF./ { f = 1 }' "$REPO/laptop/push.sh")
+out=$(run PUSH_MANIFEST="$T/manifest.json" PUSH_STAGE="$T/stage" python3 -I -c '
+import os, sys
+code = sys.argv.pop(1)
+target = os.path.join(os.path.expanduser("~"), ".claude.json")
+real_stat = os.stat
+looks = []
+def stat(p, *a, **k):
+    if p == target and sys._getframe(2).f_code.co_name == "forbidden":
+        looks.append(p)
+        if len(looks) > 1:
+            raise FileNotFoundError(p)
+    return real_stat(p, *a, **k)
+os.stat = stat
+try:
+    exec(compile(code, "push.sh", "exec"), {"__name__": "__main__"})
+finally:
+    sys.stderr.write("looks: %d\n" % len(looks))' "$PUSH_PY" preview "" 2>&1) && rc=0 || rc=$?
+rm -rf "$T/stage" "$T/manifest.json"
+if [ "$rc" -ne 0 ] || [[ $out == *Traceback* ]] || [[ $out != *"looks: "[1-9]* ]] ||
+  [[ $out != *"skills/good/leak: points into Claude Code's own state (~/.claude.json)"* ]]; then
+  bad "push.sh leaves out a link to ~/.claude.json, without failing, when the file goes while it checks" "$out"
+else
+  ok "push.sh leaves out a link to ~/.claude.json, without failing, when the file goes while it checks"
+fi
+
+push_fixture
+mkdir -p "$T/home/.claude/skills/cloud-box"
+echo "the laptop's copy" >"$T/home/.claude/skills/cloud-box/SKILL.md"
+out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ] || grep -q '^skills/cloud-box' <<<"$members" ||
+  [[ $out != *"skills/cloud-box: points into the box skill, which 05-remote-control.sh installs"* ]]; then
+  bad "push.sh leaves out a laptop skill named cloud-box, and names it" "$out"$'\n'"$members"
+else
+  ok "push.sh leaves out a laptop skill named cloud-box, and names it"
+fi
+
+# Placeholders from docs name no file, so neither list asks for them to be fixed.
+push_fixture
+cat >"$T/home/.claude/skills/good/paths.md" <<'MD'
+See ~/Workspace/<repo>/x.md, ~/.claude/skills/<name>/SKILL.md, ${HOME}/{a,b} and /Users/<you>/, and
+~/.codex/config.toml
+MD
+echo "Notes in /Users/someone/notes.md" >"$T/home/.claude/skills/good/mac.md"
+out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+users=$(sed -n '/^Mention \/Users\//,/^$/p' <<<"$out")
+if [ "$(grep '^  skills/good/paths.md: ' <<<"$out")" != "  skills/good/paths.md: ~/.codex/config.toml" ]; then
+  bad "push.sh lists a real path a copied file names, and no placeholder" "$out"
+elif grep -qx '  skills/good/paths.md' <<<"$users" || ! grep -qx '  skills/good/mac.md' <<<"$users"; then
+  bad "push.sh lists a file for a /Users/ path, not for a /Users/ placeholder" "$out"
+else
+  ok "push.sh lists the real paths copied files name, and no placeholder"
 fi
 
 push_fixture
@@ -1515,6 +1672,79 @@ for step in "02-tailscale-lockdown.sh close" 06-handover.sh; do
     ok "the README's $step line runs only from a clean checkout under safe parents, and not when the scan fails"
   fi
 done
+
+# ---- messages that name the next step ----------------------------------------
+
+base_done() { # the markers set, in $T/state
+  rm -rf "$T/state"
+  mkdir -p "$T/state"
+  for m; do touch "$T/state/$m"; done
+  run bash -c '. "$1" && print_base_done' _ "$REPO/scripts/lib.sh" 2>&1 || true
+}
+if [ "$(base_done)" != "==> Done. Next: 02-tailscale-lockdown.sh up" ]; then
+  bad "01-base.sh's closing line names the lockdown next on a new box" "$(base_done)"
+else
+  ok "01-base.sh's closing line names the lockdown next on a new box"
+fi
+if [ "$(base_done closed)" != "==> Done. The base is up to date. The lockdown has closed public SSH. Next: 06-handover.sh if the box is for someone else, otherwise nothing" ]; then
+  bad "01-base.sh's closing line names the handover, if any, after the lockdown" "$(base_done closed)"
+else
+  ok "01-base.sh's closing line names the handover, if any, after the lockdown"
+fi
+if [ "$(base_done closed handed-over)" != "==> Done. The base is up to date. This box has been handed over, so nothing comes next" ]; then
+  bad "01-base.sh's closing line names no next step after the handover" "$(base_done closed handed-over)"
+else
+  ok "01-base.sh's closing line names no next step after the handover"
+fi
+rm -rf "$T/state"
+# 01-base.sh runs only on a real host, so its call is checked as text.
+if [ "$(tail -n1 "$REPO/scripts/01-base.sh")" != print_base_done ] || grep -q '==> Done' "$REPO/scripts/01-base.sh"; then
+  bad "01-base.sh ends with the closing line that reads the markers" "$(tail -n3 "$REPO/scripts/01-base.sh")"
+else
+  ok "01-base.sh ends with the closing line that reads the markers"
+fi
+
+# A PATH with every command run() offers except claude and npm, as in a shell
+# that didn't load the box user's ~/.profile.
+mkdir -p "$T/nopath/bin" "$T/nopath/stubs"
+ln -s /usr/bin/* "$T/nopath/bin/"
+[ /bin -ef /usr/bin ] || ln -sf /bin/* "$T/nopath/bin/"
+ln -s "$STUBS"/* "$T/nopath/stubs/"
+rm -f "$T/nopath/bin/claude" "$T/nopath/bin/npm" "$T/nopath/stubs/claude" "$T/nopath/stubs/npm"
+NOPATH="$T/nopath/stubs:$T/nopath/bin:/usr/sbin:/sbin"
+UNLOADED="this shell didn't load the box user's PATH. Open a session first (ssh <box user>@<box name>), then run this script in it"
+if env -i PATH="$NOPATH" bash -c 'command -v claude || command -v npm' >/dev/null; then
+  bad "the PATH messages: the test's PATH still finds claude or npm"
+else
+  for s in scripts/04-connectors.sh scripts/05-remote-control.sh; do
+    fresh_home
+    out=$(run PATH="$NOPATH" bash "$REPO/$s" </dev/null 2>&1) && rc=0 || rc=$?
+    mkdir -p "$T/home/.local/bin"
+    touch "$T/home/.local/bin/claude"
+    chmod +x "$T/home/.local/bin/claude"
+    out2=$(run PATH="$NOPATH" bash "$REPO/$s" </dev/null 2>&1) && rc2=0 || rc2=$?
+    if [ "$rc" -eq 0 ] || [[ $out != *"claude is not on PATH – run 01-base.sh first"* ]] || [[ $out == *"Open a session first"* ]]; then
+      bad "$s says to run 01-base.sh when claude isn't installed" "$out"
+    elif [ "$rc2" -eq 0 ] || [[ $out2 != *"claude is not on PATH, though it is installed in ~/.local/bin: $UNLOADED"* ]] || [[ $out2 == *"run 01-base.sh first"* ]]; then
+      bad "$s says to open a session when claude is installed but not on PATH" "$out2"
+    else
+      ok "$s names the one cause of claude missing from PATH"
+    fi
+  done
+  fresh_home
+  out=$(run PATH="$NOPATH" REPOS= VAULTS="notes=Notes" bash "$REPO/optional/obsidian-sync.sh" </dev/null 2>&1) && rc=0 || rc=$?
+  mkdir -p "$T/home/.nvm"
+  touch "$T/home/.nvm/nvm.sh"
+  out2=$(run PATH="$NOPATH" REPOS= VAULTS="notes=Notes" bash "$REPO/optional/obsidian-sync.sh" </dev/null 2>&1) && rc2=0 || rc2=$?
+  if [ "$rc" -eq 0 ] || [[ $out != *"npm is not on PATH – run 01-base.sh first"* ]] || [[ $out == *"Open a session first"* ]]; then
+    bad "optional/obsidian-sync.sh says to run 01-base.sh when nvm isn't installed" "$out"
+  elif [ "$rc2" -eq 0 ] || [[ $out2 != *"npm is not on PATH, though nvm is installed in ~/.nvm: $UNLOADED"* ]] || [[ $out2 == *"run 01-base.sh first"* ]]; then
+    bad "optional/obsidian-sync.sh says to open a session when nvm is installed but npm isn't on PATH" "$out2"
+  else
+    ok "optional/obsidian-sync.sh names the one cause of npm missing from PATH"
+  fi
+fi
+rm -rf "$T/nopath"
 
 # ---- keys: base and handover -------------------------------------------------
 

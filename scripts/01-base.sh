@@ -155,4 +155,4 @@ USERSETUP
 echo "==> push.sh for the owner's laptop"
 print_push_line
 
-echo "==> Done. Next: 02-tailscale-lockdown.sh up"
+print_base_done

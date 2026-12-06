@@ -75,7 +75,11 @@ done
 
 ob_is_pinned() { [ "$(ob --version 2>/dev/null || true)" = "$OBSIDIAN_HEADLESS_VERSION" ]; }
 if ! ob_is_pinned; then
-  command -v npm >/dev/null || die "npm is not on PATH – run 01-base.sh first"
+  if ! command -v npm >/dev/null; then
+    [ ! -e "$HOME/.nvm/nvm.sh" ] ||
+      die "npm is not on PATH, though nvm is installed in ~/.nvm: this shell didn't load the box user's PATH. Open a session first (ssh <box user>@<box name>), then run this script in it"
+    die "npm is not on PATH – run 01-base.sh first"
+  fi
   # A running sync keeps the client it started with.
   rm -rf "$STARTED"
   echo "==> Installing obsidian-headless $OBSIDIAN_HEADLESS_VERSION"
