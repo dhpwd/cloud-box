@@ -31,12 +31,13 @@ unset OBSIDIAN_AUTH_TOKEN
 
 WORKSPACE="$HOME/Workspace"
 UNITS="$HOME/.config/systemd/user"
-# Holds <dir>.started, naming the client version, for each vault whose sync
-# has started since its link, the client and the unit file last changed. Each
-# of those changes removes the file first (the whole folder for the client or
-# the unit file, which also covers a dir whose name starts with a dot), so a
-# run that stops before the restart leaves it to the next run. The folder holds
-# nothing else.
+# Holds <dir>.started, naming the client version, for each sync that has
+# started since the client and the unit file last changed and, for a vault in
+# VAULTS, since its link last changed: a link this script didn't make isn't
+# tracked. Each of those changes removes the file first (the whole folder for
+# the client or the unit file, which also covers a dir whose name starts with
+# a dot), so a run that stops before the restart leaves it to the next run.
+# The folder holds nothing else.
 STARTED="$HOME/.config/obsidian-sync/started"
 
 # Names each unit for a folder not in VAULTS, and lists those folders in
@@ -256,7 +257,8 @@ fi
 signed_in_at=$(stat -c %Y "${XDG_CONFIG_HOME:-$HOME/.config}/obsidian-headless/auth_token" 2>/dev/null || echo 0)
 started_after_sign_in() { # unit
   local since
-  since=$(systemctl --user show -p ActiveEnterTimestamp --value --timestamp=unix "$1")
+  # Called under !, which turns off set -e here.
+  since=$(systemctl --user show -p ActiveEnterTimestamp --value --timestamp=unix "$1") || exit
   since=${since#@}
   [[ $since =~ ^[0-9]+$ ]] || since=0
   # Both times are whole seconds, so a start in the same second as the

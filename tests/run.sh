@@ -550,11 +550,13 @@ unit_calls() { # the start, restart and enable calls whose unit matches the patt
 
 rc_strays old same oldj samej
 printf '{ "agent": "reviewer" }\n' | tee "$rc/oldj.json" >"$rc/samej.json"
-unit_args claude-rc@old.service "claude remote-control --spawn same-dir --capacity 4 --name old"
-unit_args claude-rc@same.service "claude remote-control --spawn same-dir --name same"
-unit_args claude-rc@oldj.service "claude remote-control --spawn same-dir --name oldj"
-unit_args claude-rc@samej.service "claude remote-control --spawn same-dir --name samej --settings $rc/samej.json"
-out=$(rc_unchanged "$NO_SLEEP" \
+# old differs from the wanted line by its capacity only, oldj by its settings
+# file only.
+unit_args claude-rc@old.service "claude remote-control --spawn same-dir --name old"
+unit_args claude-rc@same.service "claude remote-control --spawn same-dir --capacity 4 --name same"
+unit_args claude-rc@oldj.service "claude remote-control --spawn same-dir --capacity 4 --name oldj"
+unit_args claude-rc@samej.service "claude remote-control --spawn same-dir --capacity 4 --name samej --settings $rc/samej.json"
+out=$(rc_unchanged "$NO_SLEEP" RC_CAPACITY=4 STUB_PS_ARGS="claude remote-control --spawn same-dir --capacity 4 --name app --settings $rc/app.json" \
   STUB_RC_UNITS="claude-rc@old.service:active claude-rc@same.service:active claude-rc@oldj.service:active claude-rc@samej.service:active") && st=0 || st=$?
 name="05-remote-control.sh restarts a running server not in RC_REPOS whose arguments differ, with or without a settings file, and leaves one that matches"
 if [ "$st" -ne 0 ] || [ "$(unit_calls 'old|oldj|same|samej')" != $'systemctl --user restart claude-rc@old.service\nsystemctl --user restart claude-rc@oldj.service' ]; then
@@ -1066,19 +1068,24 @@ else
   ok "$name"
 fi
 
-ob_strays side
-mkdir -p "$ob_records"
-echo "$OB_PIN" >"$ob_records/side.started"
-touch -d 2020-01-01 "$ob_records/side.started"
-out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_STARTED_AT="$OB_SIGNED_IN_AT") && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] || [ "$(unit_calls side)" != 'systemctl --user restart obsidian-sync@side.service' ] ||
-  [[ $out != *"${ob_stray_line}the owner signed in to Obsidian since it started"* ]]; then
-  bad "obsidian-sync.sh restarts a running sync not in VAULTS that started before the latest Obsidian sign-in" "$out"$'\n'"$(cat "$LOG")"
-elif [ "$(cat "$ob_records/side.started")" != "$OB_PIN" ] || [ "$(stat -c %Y "$ob_records/side.started")" = "$OB_SIGNED_IN_AT" ]; then
-  bad "obsidian-sync.sh writes the record of a sync not in VAULTS that it restarts" "$(ls -l --time-style=+%s "$ob_records")"
-else
-  ok "obsidian-sync.sh restarts a running sync not in VAULTS that started before the latest Obsidian sign-in, and writes its record"
-fi
+for when in "a day before" "in the same second as"; do
+  at=$OB_SIGNED_IN_AT
+  [ "$when" != "a day before" ] || at=$((at - 86400))
+  ob_strays side
+  mkdir -p "$ob_records"
+  echo "$OB_PIN" >"$ob_records/side.started"
+  touch -d 2020-01-01 "$ob_records/side.started"
+  out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_STARTED_AT="$at") && rc=0 || rc=$?
+  name="obsidian-sync.sh restarts a running sync not in VAULTS that started $when the latest Obsidian sign-in, and writes its record"
+  if [ "$rc" -ne 0 ] || [ "$(unit_calls side)" != 'systemctl --user restart obsidian-sync@side.service' ] ||
+    [[ $out != *"${ob_stray_line}the owner signed in to Obsidian since it started"* ]]; then
+    bad "$name" "$out"$'\n'"$(cat "$LOG")"
+  elif [ "$(cat "$ob_records/side.started")" != "$OB_PIN" ] || [ "$(stat -c %Y "$ob_records/side.started")" = "$OB_SIGNED_IN_AT" ]; then
+    bad "$name: the record" "$(ls -l --time-style=+%s "$ob_records")"
+  else
+    ok "$name"
+  fi
+done
 
 ob_strays side other
 for d in side other; do echo "$OB_PIN" >"$ob_records/$d.started"; done
