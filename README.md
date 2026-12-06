@@ -238,6 +238,8 @@ Answer `y` to each question, wait until it says it is running, then press Ctrl+C
 
 It installs a systemd user unit, `claude-rc@<dir>.service`, for each repo or vault in `RC_REPOS` and starts it. Each server shows in the Claude apps and starts a session in its folder whenever one is opened there. Sessions follow `defaultMode` in the owner's `settings.json`, and a `<dir>:<agent>` entry has every session that server starts run as that agent. The script then waits and checks each server stayed up. If one didn't, it names the cause it can see: the trust step missed, Remote Control off for the owner's organisation, or the journal lines to read. Run again, it restarts only the servers whose settings changed, and says that their open sessions stop until next opened in the app.
 
+Every run also installs the box skill, `skills/cloud-box/SKILL.md`, as the box user's `~/.claude/skills/cloud-box/SKILL.md`, replacing a skill of the same name that `push.sh` copied from the laptop. It tells a session on the box what the box is and what it can't do without root, and has it walk the owner through any step that needs them.
+
 ### 8. Try it (owner, phone)
 
 1. With the laptop shut, continue on the phone a session started in the desktop app
@@ -307,6 +309,8 @@ Every Remote Control server opens one session in its repo or vault the first tim
 
 As root, add it to `REPOS` or `VAULTS` (and `RC_REPOS`, if that is set) in `/opt/cloud-box/box.env`. Then, as the box user: for a repo, `03-repos.sh`. For a vault, `optional/obsidian-sync.sh` in a box-user session on the owner's laptop, where the owner pastes the commands and types an end-to-end encrypted vault's password. It links only the new vault and starts its sync. Then its `.claude` copy line from step 5. Then the trust step for the new repo or vault, and `05-remote-control.sh`. The servers and syncs already running are left alone. For an owner who doesn't use a terminal, a helper does it on a call, sending each command for the owner to paste (see below).
 
+A session on the box can also add a folder, or a vault once one already syncs, for the Claude apps without root: the box skill has the steps. Such a folder isn't in `box.env`, so `05-remote-control.sh` and `optional/obsidian-sync.sh` name its unit in their "not in RC_REPOS" or "not in VAULTS" note and leave it running.
+
 ## If a setup is interrupted
 
 Every script is safe to run again and stops, naming the step to resume, when something it needs is missing.
@@ -352,7 +356,7 @@ runuser -l <box user> -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) /opt/cloud-box/scri
 | `scripts/02-tailscale-lockdown.sh close` | root                                         | the owner's laptop connected over the tailnet            |
 | `scripts/06-handover.sh`                 | root                                         | a confirmed close                                        |
 
-`scripts/lib.sh` is sourced by the others: it reads and checks the inputs. `tests/run.sh` tests the checks, the laptop script, the vault script and the key and lockdown handling without root, network or a server.
+`scripts/lib.sh` is sourced by the others: it reads and checks the inputs. `skills/cloud-box/SKILL.md` is the box skill, which `05-remote-control.sh` installs for the box user on every run, replacing one of the same name. `tests/run.sh` tests the checks, the laptop script, the vault script and the key and lockdown handling without root, network or a server.
 
 ## Optional scripts
 

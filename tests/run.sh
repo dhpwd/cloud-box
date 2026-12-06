@@ -233,7 +233,7 @@ fresh_home() {
 REAL_HOME=$HOME
 watched() {
   for p in "$REAL_HOME/.config/systemd/user/claude-rc@.service" "$REAL_HOME/.config/systemd/user/obsidian-sync@.service" \
-    "$REAL_HOME/.tmux.conf" \
+    "$REAL_HOME/.tmux.conf" "$REAL_HOME/.claude/skills/cloud-box/SKILL.md" \
     /etc/cloud-box /run/cloud-box \
     /etc/ssh/sshd_config.d/00-cloud-box-key-only.conf; do
     if [ -e "$p" ]; then printf '%s %s\n' "$p" "$(sha256sum "$p" 2>/dev/null | cut -c1-16 || echo dir)"; else echo "$p absent"; fi
@@ -409,6 +409,8 @@ elif [[ $out != *"/login"* ]]; then
   bad "05-remote-control.sh stops when Claude is signed out: owner's step not named" "$out"
 elif [ -e "$T/home/.config/systemd/user/claude-rc@.service" ] || grep -q '^systemctl' "$LOG"; then
   bad "05-remote-control.sh stops when Claude is signed out: wrote a unit before stopping" "$(cat "$LOG")"
+elif [ -e "$T/home/.claude" ]; then
+  bad "05-remote-control.sh stops when Claude is signed out: wrote the box skill before stopping" "$(find "$T/home/.claude")"
 else
   ok "05-remote-control.sh stops when Claude is signed out, naming the owner's step"
 fi
@@ -419,6 +421,8 @@ if out=$(run STUB_LINGER=no bash "$REPO/scripts/05-remote-control.sh" 2>&1); the
   bad "05-remote-control.sh stops when lingering is off: exited 0" "$out"
 elif [[ $out != *"lingering is off"* ]] || [ -e "$T/home/.config/systemd/user/claude-rc@.service" ]; then
   bad "05-remote-control.sh stops when lingering is off, before writing a unit" "$out"
+elif [ -e "$T/home/.claude" ]; then
+  bad "05-remote-control.sh stops when lingering is off: wrote the box skill before stopping" "$(find "$T/home/.claude")"
 else
   ok "05-remote-control.sh stops when lingering is off, before writing a unit"
 fi
@@ -436,6 +440,37 @@ if [[ $out != *"app: running, unchanged"* ]] || grep -q 'restart' "$LOG" || [ "$
   bad "05-remote-control.sh leaves an unchanged server and its settings file alone" "$out"
 else
   ok "05-remote-control.sh leaves an unchanged server and its settings file alone"
+fi
+# The box skill, on the same running, unchanged server, so no run waits for a
+# start. Every run rewrites the unit file, so a second run is checked by content.
+skill="$T/home/.claude/skills/cloud-box/SKILL.md"
+rc_unchanged() {
+  run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes \
+    STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
+    bash "$REPO/scripts/05-remote-control.sh" 2>&1
+}
+home_snapshot() {
+  (cd "$T/home" && find . -printf '%y %m %p %l\n' | sort && find . -type f -exec sha256sum {} + | sort)
+}
+if ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill" || [[ $out != *"installed at ~/.claude/skills/cloud-box/SKILL.md"* ]]; then
+  bad "05-remote-control.sh installs the box skill as the repo has it, and says where" "$out"
+else
+  ok "05-remote-control.sh installs the box skill as the repo has it, and says where"
+fi
+mkdir -p "${skill%/*}"
+printf -- '---\nname: cloud-box\ndescription: the laptop copy push.sh sent\n---\n' >"$skill"
+out=$(rc_unchanged) || true
+if ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill"; then
+  bad "05-remote-control.sh replaces a different skill of the same name" "$out"$'\n'"$(cat "$skill")"
+else
+  ok "05-remote-control.sh replaces a different skill of the same name"
+fi
+before=$(home_snapshot)
+out=$(rc_unchanged) || true
+if ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill" || [ "$(home_snapshot)" != "$before" ]; then
+  bad "05-remote-control.sh run again leaves the box skill as it is and changes nothing else" "$out"$'\n'"$(diff <(echo "$before") <(home_snapshot))"
+else
+  ok "05-remote-control.sh run again leaves the box skill as it is and changes nothing else"
 fi
 out=$(run REPOS="app=org/app" RC_REPOS="app:writer" STUB_ACTIVE=yes STUB_RC_UNITS="claude-rc@old.service:inactive" \
   STUB_PS_ARGS="claude remote-control --spawn same-dir --name app --settings $rc/app.json" \
