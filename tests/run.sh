@@ -156,7 +156,8 @@ stub loginctl 'echo "${STUB_LINGER:-yes}"'
 # A unit started or restarted is active from then on, unless STUB_DOWN is set,
 # $STUB_DIR/stays-down/<unit> exists, or it is a sync whose unit file names a
 # working directory that is missing. A unit reports it became active at
-# STUB_STARTED_AT, or now, and its own name as its main PID.
+# STUB_STARTED_AT, or now, and its own name as its main PID. Reading the start
+# time of the unit named in STUB_SHOW_FAILS fails with status 4.
 stub systemctl 'u=${!#}
 case " $* " in
   *" is-active "*) [ -z "${STUB_DOWN:-}" ] && { [ "${STUB_ACTIVE:-no}" = yes ] || [ -e "$STUB_DIR/active/$u" ]; } ;;
@@ -167,7 +168,7 @@ case " $* " in
       if grep -qsx "WorkingDirectory=%h/Workspace/%i" "$HOME/.config/systemd/user/obsidian-sync@.service" && [ ! -d "$HOME/Workspace/${d%.service}" ]; then exit 0; fi ;;
     esac
     touch "$STUB_DIR/active/$u" ;;
-  *" show "*ActiveEnterTimestamp*) echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
+  *" show "*ActiveEnterTimestamp*) [ "$u" != "${STUB_SHOW_FAILS:-}" ] || exit 4; echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
   *" show "*) echo "$u" ;;
   *list-units*)
     for e in ${STUB_RC_UNITS:-}; do
@@ -1086,6 +1087,15 @@ for when in "a day before" "in the same second as"; do
     ok "$name"
   fi
 done
+
+ob_strays side
+echo "$OB_PIN" >"$ob_records/side.started"
+out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_SHOW_FAILS=obsidian-sync@side.service 2>&1) && rc=0 || rc=$?
+if [ "$rc" -ne 4 ] || [ -n "$(unit_calls side)" ] || [[ $out == *"==> side"* ]]; then
+  bad "obsidian-sync.sh stops, restarting nothing, when it can't read a running sync's start time" "rc=$rc"$'\n'"$out"$'\n'"$(cat "$LOG")"
+else
+  ok "obsidian-sync.sh stops, restarting nothing, when it can't read a running sync's start time"
+fi
 
 ob_strays side other
 for d in side other; do echo "$OB_PIN" >"$ob_records/$d.started"; done
