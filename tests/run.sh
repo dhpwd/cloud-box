@@ -1886,8 +1886,23 @@ else
   ok "after a no, the revert's result, a failure included, goes to the journal"
 fi
 
+close_fixture
+# The sleep keeps the close at its second prompt, so the revert stops it, then
+# fails to turn ufw off.
+out=$({ echo yes; sleep 4; } | run STUB_UID=0 STUB_UFW_DISABLE=1 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>&1) || true
+wait_lock_free || true
+if [[ $out != *"close was stopped"* ]] || [[ $out != *"The revert did not finish (turning ufw off)"* ]] ||
+  [[ $out == *"undone"* ]] || [[ $out == *"Public SSH is open again"* ]]; then
+  bad "a revert whose undo fails tells the close's terminal it stopped the close, not that it undid it" "$out"
+else
+  ok "a revert whose undo fails tells the close's terminal it stopped the close, not that it undid it"
+fi
+
 # The close's stderr is a pipe that is full, or that nobody reads: the revert
-# still undoes the close, records it and lets go of the lock.
+# still undoes the close, records it and lets go of the lock. The pipe is in
+# that state before the first yes goes in, so before the revert is armed. With
+# no terminal on stdin the close prints no prompt, so a full pipe can't stop it
+# before then.
 for mode in full unread; do
   close_fixture
   mkfifo "$T/errpipe"
@@ -1895,10 +1910,15 @@ for mode in full unread; do
   # shellcheck disable=SC2217 # sleep is meant not to read
   sleep 30 <"$T/errpipe" &
   holder=$!
-  { echo yes; sleep 4; } | run STUB_UID=0 STUB_UFW_SLOW=1 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close >"$T/close-$mode.out" 2>"$T/errpipe" &
+  # The first yes waits for the pipe to be in state, at most 20 seconds, so a
+  # test that fails before then can't hang the suite.
+  { for _ in $(seq 200); do [ -e "$T/pipe-ready-$mode" ] && break; sleep 0.1; done; echo yes; sleep 4; } |
+    run STUB_UID=0 STUB_UFW_SLOW=1 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>"$T/errpipe" >"$T/close-$mode.out" &
   close_pid=$!
+  # Stderr is opened before stdout, so the output file shows the close holds
+  # the pipe. The reader stays until then, or the close waits on the open for good.
   for _ in $(seq 40); do
-    grep -q 'Auto-revert armed' "$T/close-$mode.out" 2>/dev/null && break
+    [ -e "$T/close-$mode.out" ] && break
     sleep 0.1
   done
   if [ "$mode" = full ]; then
@@ -1914,7 +1934,15 @@ for n in (4096, 1):
         pass' "$T/errpipe"
   else
     kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
   fi
+  touch "$T/pipe-ready-$mode"
+  # The close takes the lock before it arms the revert, so the lock is checked
+  # only once the revert is armed.
+  for _ in $(seq 100); do
+    grep -q 'Auto-revert armed' "$T/close-$mode.out" 2>/dev/null && break
+    sleep 0.1
+  done
   freed=
   wait_lock_free && freed=1
   if [ -z "$freed" ] || ! grep -q '^ufw --force disable' "$LOG" || ! grep -q '^logger -t cloud-box The revert has run' "$LOG"; then
