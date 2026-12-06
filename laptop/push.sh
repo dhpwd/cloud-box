@@ -133,10 +133,13 @@ def ident(p):
         return None
 
 
-FORBIDDEN_FILES = {
-    ident(CLAUDE_JSON): "Claude Code's own state (~/.claude.json)",
-    ident(os.path.join(CLAUDE, ".credentials.json")): "Claude Code's sign-in",
-}
+# Matched by device and inode, and in forbidden() by name too: either file
+# can be replaced after its identity is read here.
+SECRET_FILES = [
+    (HOME, ".claude.json", "Claude Code's own state (~/.claude.json)"),
+    (CLAUDE, ".credentials.json", "Claude Code's sign-in"),
+]
+FORBIDDEN_FILES = {ident(os.path.join(d, n)): why for d, n, why in SECRET_FILES}
 # Older Claude Code kept backups beside ~/.claude.json. They are found by
 # listing the home directory, so no character in its path is read as a
 # pattern, and matched by device and inode, so a link that spells the path
@@ -158,9 +161,13 @@ def forbidden(rp):
     why = FORBIDDEN_FILES.get(ident(rp))
     if why:
         return why
-    # By name too, where the path resolves, for a backup written after the
-    # listing above.
-    if ident(os.path.dirname(rp)) == ident(HOME) and os.path.basename(rp).lower().startswith(".claude.json.backup"):
+    # By name too, where the path resolves, for a file replaced since its
+    # identity was read and a backup written after the listing above.
+    parent, name = ident(os.path.dirname(rp)), os.path.basename(rp).lower()
+    for d, n, why in SECRET_FILES:
+        if name == n and parent == ident(d):
+            return why
+    if parent == ident(HOME) and name.startswith(".claude.json.backup"):
         return "a backup of Claude Code's state (~/.claude.json.backup)"
     if os.path.isfile(rp) and HISTORY.match(os.path.basename(rp)):
         return "a history file"
@@ -392,9 +399,9 @@ def workspace_refs():
 
 
 def expand(p, base):
-    for prefix in ("~/", "$HOME/", "${HOME}/"):
-        if p.startswith(prefix):
-            return os.path.join(HOME, p[len(prefix):])
+    m = HOME_PREFIX.match(p)
+    if m:
+        return os.path.join(HOME, p[m.end():])
     return p if p.startswith("/") else os.path.join(base, p)
 
 

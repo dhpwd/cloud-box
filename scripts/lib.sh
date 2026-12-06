@@ -316,6 +316,15 @@ require_box_user() {
   [ "$(id -un)" = "$BOX_USER" ] || die "run this as $BOX_USER (BOX_USER in box.env), not as $(id -un)"
 }
 
+# <command> <file the base installs with it> <where it is installed>: stops
+# when the command isn't on PATH, saying whether the base installed it.
+require_on_path() {
+  command -v "$1" >/dev/null && return
+  [ ! -e "$2" ] ||
+    die "$1 is not on PATH, though $3: this shell didn't load the box user's PATH. Open a session first (ssh <box user>@<box name>), then run this script in it"
+  die "$1 is not on PATH – run 01-base.sh first"
+}
+
 # Files in the box user's home are edited as that user, never as root: the
 # agents run as that account and could point a path there at a system file.
 as_box_user() {

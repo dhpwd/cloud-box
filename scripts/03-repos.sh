@@ -59,7 +59,7 @@ ran=()
 # and later and bun skip them, and those are listed for the owner to approve with
 # the repo's pinned manager, never approved here.
 install_node() {
-  local dir=$1 path=$2 pm=$3 pinned list mods inv stamp log rc=0 skipped='' info='' approve='' ignored_err=''
+  local dir=$1 path=$2 pm=$3 pinned list mods inv why stamp log rc=0 skipped='' info='' approve='' ignored_err=''
   local run=("$pm") args=(install --frozen-lockfile)
   [ "$pm" != npm ] || args=(ci)
   pinned=$(jq -r '.packageManager // empty' "$path/package.json" 2>/dev/null || true)
@@ -69,10 +69,11 @@ install_node() {
   log=$(mktemp)
   (cd "$path" && "${run[@]}" "${args[@]}") 2>&1 | tee "$log" || rc=$?
   # pnpm 12 exits non-zero when it skipped build scripts, and on a re-run it
-  # does so without rewriting its inventory. Only the last error code is the
-  # install's own: a pnpm that a lifecycle script runs prints its codes first.
+  # does so without rewriting its inventory. That exit isn't a failed install.
+  # Only the last error code is the install's own: a pnpm that a lifecycle
+  # script runs prints its codes first.
   [ "$pm" != pnpm ] || [ "$rc" -eq 0 ] ||
-    [ "$(grep -oE 'ERR_PNPM_[A-Z_]+|ELIFECYCLE' "$log" | tail -1)" != ERR_PNPM_IGNORED_BUILDS ] || ignored_err=1
+    [ "$(grep -oE 'ERR_PNPM_[A-Z_]+|ELIFECYCLE' "$log" | tail -1)" != ERR_PNPM_IGNORED_BUILDS ] || { ignored_err=1; rc=0; }
   case $pm in
     npm)
       if [ "$rc" -eq 0 ]; then
@@ -91,25 +92,23 @@ install_node() {
         # A failed lookup isn't read as the default: the inventory it would
         # point to may be one the repo no longer uses.
         approve="${run[*]} approve-builds, then ${run[*]} install --frozen-lockfile"
-        if ! mods=$( (cd "$path" && "${run[@]}" config get modules-dir) 2>/dev/null); then
-          { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ]; } || skipped="unknown, as ${run[*]} config get modules-dir failed: run ${run[*]} ignored-builds in the repo"
-        else
+        inv=
+        if mods=$( (cd "$path" && "${run[@]}" config get modules-dir) 2>/dev/null); then
           [ -n "$mods" ] && [ "$mods" != undefined ] || mods=node_modules
           case $mods in /*) inv="$mods/.modules.yaml" ;; *) inv="$path/$mods/.modules.yaml" ;; esac
-          if [ ! -f "$inv" ] || { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ] && [ ! "$inv" -nt "$stamp" ]; }; then
-            { [ "$rc" -ne 0 ] && [ -z "$ignored_err" ]; } || skipped="unknown, as there is no $mods/.modules.yaml: run ${run[*]} ignored-builds in the repo"
-          elif ! skipped=$(jq -er '(.ignoredBuilds // []) | join(", ")' "$inv" 2>/dev/null); then
-            # Read as YAML only from a block list, an empty flow list or no
-            # key. Anything else under the key leaves the list unknown.
-            if ! grep -q '^layoutVersion:' "$inv" || grep -Eq '^ignoredBuilds:[[:space:]]*[^[:space:][]' "$inv" ||
-              { grep -Eq '^ignoredBuilds:[[:space:]]*\[' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; }; then
-              skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
-            else
-              skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g')
-              if [ -z "$skipped" ] && grep -q '^ignoredBuilds:' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; then
-                skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
-              fi
-            fi
+          why="there is no $mods/.modules.yaml"
+        else
+          why="${run[*]} config get modules-dir failed"
+        fi
+        if [ ! -f "$inv" ] || { [ "$rc" -ne 0 ] && [ ! "$inv" -nt "$stamp" ]; }; then
+          [ "$rc" -ne 0 ] || skipped="unknown, as $why: run ${run[*]} ignored-builds in the repo"
+        elif ! skipped=$(jq -er '(.ignoredBuilds // []) | join(", ")' "$inv" 2>/dev/null); then
+          # Read as YAML only from a block list, an empty flow list or no
+          # key. Anything else under the key leaves the list unknown.
+          skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g')
+          if ! grep -q '^layoutVersion:' "$inv" ||
+            { [ -z "$skipped" ] && grep -q '^ignoredBuilds:' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; }; then
+            skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
           fi
         fi
       fi ;;
@@ -128,10 +127,8 @@ install_node() {
         fi
       fi ;;
   esac
-  if [ -n "$ignored_err" ]; then
-    rc=0
-    [ -n "$skipped" ] || skipped="unknown, as pnpm reported skipped build scripts its inventory doesn't list: run ${run[*]} ignored-builds in the repo"
-  fi
+  [ -z "$ignored_err" ] || [ -n "$skipped" ] ||
+    skipped="unknown, as pnpm reported skipped build scripts its inventory doesn't list: run ${run[*]} ignored-builds in the repo"
   rm -f "$stamp" "$log"
   [ -z "$info" ] || ran+=("$dir ($pm): $info")
   [ -z "$skipped" ] || blocked+=("$dir ($pm): $skipped. Approve the ones the owner trusts with: $approve")

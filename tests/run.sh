@@ -237,6 +237,19 @@ fresh_home() {
   : >"$LOG"
 }
 
+# <dir> <command>…: prints a PATH with every command run() offers except
+# these, which /usr/bin, /bin and the stubs would otherwise supply.
+path_without() {
+  local d=$1 c
+  shift
+  mkdir -p "$d/bin" "$d/stubs"
+  ln -s /usr/bin/* "$d/bin/"
+  [ /bin -ef /usr/bin ] || ln -sf /bin/* "$d/bin/"
+  ln -s "$STUBS"/* "$d/stubs/"
+  for c; do rm -f "$d/bin/$c" "$d/bin/$c"-* "$d/stubs/$c"; done
+  echo "$d/stubs:$d/bin:/usr/sbin:/sbin"
+}
+
 # Paths outside the temporary directory that a script under test would write if
 # its isolation failed.
 REAL_HOME=$HOME
@@ -1382,6 +1395,32 @@ else
   ok "push.sh leaves out a link to ~/.claude.json, without failing, when the file goes while it checks"
 fi
 
+# ~/.claude.json replaced while push.sh runs has another identity, but the
+# same name.
+push_fixture
+rm "$T/home/.claude.json"
+mkfifo "$T/home/.claude.json"
+(
+  exec 7>"$T/home/.claude.json"
+  rm -f "$T/home/.claude.json"
+  echo "{\"mcpServers\": {\"x\": {\"headers\": {\"K\": \"$SENTINEL\"}}}}" >"$T/home/.claude.json"
+  echo '{}' >&7
+  exec 7>&-
+) &
+writer=$!
+out=$(printf 'yes\n' | run timeout 30 bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+kill "$writer" 2>/dev/null || true
+wait "$writer" || true
+c=$(ssh_call_with tar)
+members=
+[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+if [ -z "$c" ] || grep -q '^skills/good/leak' <<<"$members" ||
+  [[ $out != *"skills/good/leak: points into Claude Code's own state (~/.claude.json)"* ]]; then
+  bad "push.sh leaves out a link to ~/.claude.json replaced while it runs" "$out"$'\n'"$members"
+else
+  ok "push.sh leaves out a link to ~/.claude.json replaced while it runs"
+fi
+
 push_fixture
 mkdir -p "$T/home/.claude/skills/cloud-box"
 echo "the laptop's copy" >"$T/home/.claude/skills/cloud-box/SKILL.md"
@@ -1511,14 +1550,7 @@ else
   ok "push.sh sends nothing unless the answer is yes"
 fi
 
-# A PATH with every command run() offers except git, which /usr/bin and the
-# git stub would otherwise supply.
-mkdir -p "$T/nogit/bin" "$T/nogit/stubs"
-ln -s /usr/bin/* "$T/nogit/bin/"
-[ /bin -ef /usr/bin ] || ln -sf /bin/* "$T/nogit/bin/"
-ln -s "$STUBS"/* "$T/nogit/stubs/"
-rm -f "$T/nogit/bin/git" "$T/nogit/bin"/git-* "$T/nogit/stubs/git"
-NOGIT_PATH="$T/nogit/stubs:$T/nogit/bin:/usr/sbin:/sbin"
+NOGIT_PATH=$(path_without "$T/nogit" git)
 push_fixture
 if env -i PATH="$NOGIT_PATH" bash -c 'command -v git' >/dev/null; then
   bad "push.sh without git: the test's PATH still finds git"
@@ -1704,14 +1736,8 @@ else
   ok "01-base.sh ends with the closing line that reads the markers"
 fi
 
-# A PATH with every command run() offers except claude and npm, as in a shell
-# that didn't load the box user's ~/.profile.
-mkdir -p "$T/nopath/bin" "$T/nopath/stubs"
-ln -s /usr/bin/* "$T/nopath/bin/"
-[ /bin -ef /usr/bin ] || ln -sf /bin/* "$T/nopath/bin/"
-ln -s "$STUBS"/* "$T/nopath/stubs/"
-rm -f "$T/nopath/bin/claude" "$T/nopath/bin/npm" "$T/nopath/stubs/claude" "$T/nopath/stubs/npm"
-NOPATH="$T/nopath/stubs:$T/nopath/bin:/usr/sbin:/sbin"
+# As in a shell that didn't load the box user's ~/.profile.
+NOPATH=$(path_without "$T/nopath" claude npm)
 UNLOADED="this shell didn't load the box user's PATH. Open a session first (ssh <box user>@<box name>), then run this script in it"
 if env -i PATH="$NOPATH" bash -c 'command -v claude || command -v npm' >/dev/null; then
   bad "the PATH messages: the test's PATH still finds claude or npm"

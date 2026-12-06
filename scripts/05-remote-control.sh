@@ -23,11 +23,7 @@ set -euo pipefail
 read_inputs
 require_box_user
 
-if ! command -v claude >/dev/null; then
-  [ ! -e "$HOME/.local/bin/claude" ] ||
-    die "claude is not on PATH, though it is installed in ~/.local/bin: this shell didn't load the box user's PATH. Open a session first (ssh <box user>@<box name>), then run this script in it"
-  die "claude is not on PATH – run 01-base.sh first"
-fi
+require_on_path claude "$HOME/.local/bin/claude" "it is installed in ~/.local/bin"
 # Signed out, `claude auth status` exits 1 and prints "loggedIn": false.
 if ! auth=$(claude auth status 2>/dev/null) ||
   [ "$(printf '%s' "$auth" | jq -r '.loggedIn' 2>/dev/null)" != true ]; then
