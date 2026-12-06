@@ -133,13 +133,14 @@ def ident(p):
         return None
 
 
-# Matched by device and inode, and in forbidden() by name too: either file
-# can be replaced after its identity is read here.
+# Matched by device and inode, and in forbidden() by where they resolve too:
+# either file, or the file it links to, can be replaced after its identity
+# is read here.
 SECRET_FILES = [
-    (HOME, ".claude.json", "Claude Code's own state (~/.claude.json)"),
-    (CLAUDE, ".credentials.json", "Claude Code's sign-in"),
+    (CLAUDE_JSON, "Claude Code's own state (~/.claude.json)"),
+    (os.path.join(CLAUDE, ".credentials.json"), "Claude Code's sign-in"),
 ]
-FORBIDDEN_FILES = {ident(os.path.join(d, n)): why for d, n, why in SECRET_FILES}
+FORBIDDEN_FILES = {ident(p): why for p, why in SECRET_FILES}
 # Older Claude Code kept backups beside ~/.claude.json. They are found by
 # listing the home directory, so no character in its path is read as a
 # pattern, and matched by device and inode, so a link that spells the path
@@ -161,11 +162,13 @@ def forbidden(rp):
     why = FORBIDDEN_FILES.get(ident(rp))
     if why:
         return why
-    # By name too, where the path resolves, for a file replaced since its
-    # identity was read and a backup written after the listing above.
+    # By folder and name too, for a file replaced since its identity was
+    # read and a backup written after the listing above. The name is
+    # compared in lower case, as a Mac's volume does.
     parent, name = ident(os.path.dirname(rp)), os.path.basename(rp).lower()
-    for d, n, why in SECRET_FILES:
-        if name == n and parent == ident(d):
+    for p, why in SECRET_FILES:
+        t = real(p)
+        if name == os.path.basename(t).lower() and parent == ident(os.path.dirname(t)):
             return why
     if parent == ident(HOME) and name.startswith(".claude.json.backup"):
         return "a backup of Claude Code's state (~/.claude.json.backup)"
@@ -342,20 +345,22 @@ def archive():
 
 
 IMPORT = re.compile(r"(?<![\w.@])@((?:~|\$HOME|\$\{HOME\}|\.{1,2})?/[^\s'\"`)\]>,;]+|[^\s'\"`)\]>,;@]+\.md)")
-HOMEPATH = re.compile(r"(?:~|\$HOME|\$\{HOME\})/[^\s'\"`)\]>,;:*]+")
+HOMEPATH = re.compile(r"(?:~|\$HOME|\$\{HOME\})/[^\s'\"`)\]>,;:*}]+")
 # A placeholder, such as ~/Workspace/<repo> or {skills}, names no real path.
 PLACEHOLDER = re.compile(r"[<{}$]")
 HOME_PREFIX = re.compile(r"^(?:~|\$HOME|\$\{HOME\})/")
-USERS = re.compile(r"(?:/Users/|%s/)(?![<{$])" % re.escape(HOME))
+# Only < and { mark a placeholder here: /Users/$USER/... is a real Mac path.
+USERS = re.compile(r"(?:/Users/|%s/)(?![<{])" % re.escape(HOME))
 
 
 def landed(path, names):
-    """True if a laptop path resolves to something that was sent."""
+    """True if a laptop path resolves to something that was sent, or to the
+    box skill, which 05-remote-control.sh installs."""
     path = os.path.normpath(path)
     if not under(path, CLAUDE):
         return False
     rel = path[len(CLAUDE) + 1:]
-    return any(under(n, rel) for n in names)
+    return under(rel, "skills/cloud-box") or any(under(n, rel) for n in names)
 
 
 def on_box(path):

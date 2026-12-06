@@ -498,13 +498,13 @@ write_auto_reboot() {
     'Unattended-Upgrade::Automatic-Reboot-Time "04:00";' >"$APT_CONF_D/52cloud-box-reboot"
 }
 
-# 01-base.sh's last line. The base can run again after the lockdown or the
-# handover, when the README's next step is already done.
+# 01-base.sh's last line. The base can run again after the lockdown, which
+# comes before steps 3 to 8 on an owner's own box, or after the handover.
 print_base_done() {
   if [ -e "$HANDED_OVER_MARKER" ]; then
     echo "==> Done. The base is up to date. This box has been handed over, so nothing comes next"
   elif [ -e "$CLOSED_MARKER" ]; then
-    echo "==> Done. The base is up to date. The lockdown has closed public SSH. Next: 06-handover.sh if the box is for someone else, otherwise nothing"
+    echo "==> Done. The base is up to date. The lockdown has closed public SSH. Next: carry on from the README step you had reached (06-handover.sh comes last, and only if the box is for someone else)"
   else
     echo "==> Done. Next: 02-tailscale-lockdown.sh up"
   fi

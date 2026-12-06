@@ -39,8 +39,8 @@ for r in "${RC_DIRS[@]}"; do
   die "$HOME/Workspace/$r is missing – run $step first"
 done
 
-# The box skill, as the build has it: it replaces one of the same name that
-# push.sh copied from the laptop.
+# The box skill, as the build has it, replacing any skill of that name
+# already there. push.sh leaves a laptop skill of that name out.
 install -D -m 0644 "$CLOUD_BOX_DIR/skills/cloud-box/SKILL.md" "$HOME/.claude/skills/cloud-box/SKILL.md"
 
 conf="$HOME/.config/claude-rc"

@@ -68,11 +68,11 @@ install_node() {
   stamp=$(mktemp)
   log=$(mktemp)
   (cd "$path" && "${run[@]}" "${args[@]}") 2>&1 | tee "$log" || rc=$?
-  # pnpm 12 exits non-zero when it skipped build scripts, and on a re-run it
-  # does so without rewriting its inventory. That exit isn't a failed install.
-  # Only the last error code is the install's own: a pnpm that a lifecycle
-  # script runs prints its codes first.
-  [ "$pm" != pnpm ] || [ "$rc" -eq 0 ] ||
+  # pnpm 12 exits 1 when it skipped build scripts, and on a re-run it does so
+  # without rewriting its inventory. That exit isn't a failed install. Only
+  # the last error code is the install's own: a pnpm that a lifecycle script
+  # runs prints its codes first.
+  [ "$pm" != pnpm ] || [ "$rc" -ne 1 ] ||
     [ "$(grep -oE 'ERR_PNPM_[A-Z_]+|ELIFECYCLE' "$log" | tail -1)" != ERR_PNPM_IGNORED_BUILDS ] || { ignored_err=1; rc=0; }
   case $pm in
     npm)
@@ -102,12 +102,15 @@ install_node() {
         fi
         if [ ! -f "$inv" ] || { [ "$rc" -ne 0 ] && [ ! "$inv" -nt "$stamp" ]; }; then
           [ "$rc" -ne 0 ] || skipped="unknown, as $why: run ${run[*]} ignored-builds in the repo"
-        elif ! skipped=$(jq -er '(.ignoredBuilds // []) | join(", ")' "$inv" 2>/dev/null); then
-          # Read as YAML only from a block list, an empty flow list or no
-          # key. Anything else under the key leaves the list unknown.
-          skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g')
-          if ! grep -q '^layoutVersion:' "$inv" ||
-            { [ -z "$skipped" ] && grep -q '^ignoredBuilds:' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; }; then
+        elif ! skipped=$(jq -er 'select(type == "object") | if has("ignoredBuilds") then .ignoredBuilds else [] end |
+            select(type == "array") | join(", ")' "$inv" 2>/dev/null); then
+          # Read only what pnpm writes: JSON as above, or YAML with a
+          # layoutVersion line whose ignoredBuilds is a block list, [] or
+          # absent. Anything else, an unreadable file included, is unknown.
+          if ! grep -q '^layoutVersion:' "$inv" || grep -Eq '^ignoredBuilds:[[:space:]]*[^[:space:][]' "$inv" ||
+            { grep -Eq '^ignoredBuilds:[[:space:]]*\[' "$inv" && ! grep -Eq '^ignoredBuilds:[[:space:]]*\[\][[:space:]]*$' "$inv"; } ||
+            ! skipped=$(sed -n '/^ignoredBuilds:/,/^[^[:space:]-]/s/^[[:space:]]*-[[:space:]]*//p' "$inv" | tr -d "'\"" | paste -sd, - | sed 's/,/, /g') ||
+            { [ -z "$skipped" ] && grep -Eq '^ignoredBuilds:[[:space:]]*$' "$inv"; }; then
             skipped="unknown, as $mods/.modules.yaml couldn't be read: run ${run[*]} ignored-builds in the repo"
           fi
         fi
@@ -121,7 +124,8 @@ install_node() {
           bun_workspaces+=("$dir (bun): check by hand that each workspace's dependencies with an install script (native modules, engines) built, and approve the ones the owner trusts with: $approve")
         fi
         if list=$(cd "$path" && "${run[@]}" pm untrusted 2>/dev/null); then
-          skipped=$(sed -n 's#^\./node_modules/\(.*\) @\(.*\)$#\1@\2#p' <<<"$list" | paste -sd, - | sed 's/,/, /g')
+          # Colour codes, which bun adds under FORCE_COLOR, are stripped first.
+          skipped=$(sed -n 's/\x1b\[[0-9;]*m//g; s#^\./node_modules/\(.*\) @\(.*\)$#\1@\2#p' <<<"$list" | paste -sd, - | sed 's/,/, /g')
         else
           skipped="unknown, as ${run[*]} pm untrusted failed: run it in the repo"
         fi

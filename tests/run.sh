@@ -80,7 +80,9 @@ esac'
 # As pnpm 12 does, the modules folder comes from pnpm-workspace.yaml's
 # modulesDir, as written, and modules-dir in .npmrc is ignored. With
 # STUB_PNPM_NESTED, a pnpm that a postinstall script runs prints its skipped
-# builds before the install itself fails.
+# builds before the install itself fails: with pnpm 12's code, an older
+# pnpm's ELIFECYCLE (between thin spaces, as pnpm 9 prints it), or killed
+# with no code.
 stub pnpm 'm=$(sed -n "s/^modulesDir:[[:space:]]*//p" pnpm-workspace.yaml 2>/dev/null)
 if [ "$1 $2 $3" = "config get modules-dir" ]; then [ -z "${STUB_PNPM_CONFIG_FAIL:-}" ] || exit 1; echo "${m:-undefined}"; exit 0; fi
 [ "$1" = install ] || exit 0
@@ -91,7 +93,12 @@ m=${m:-node_modules}
 mkdir -p "$m"
 if [ -n "${STUB_PNPM_NESTED:-}" ]; then
   echo "{}" >"$m/.modules.yaml"
-  printf ". postinstall: Error: ERR_PNPM_IGNORED_BUILDS\nError: ERR_PNPM_EXECUTOR_LIFECYCLE_SCRIPT_FAILED\n"
+  echo ". postinstall: Error: ERR_PNPM_IGNORED_BUILDS"
+  case $STUB_PNPM_NESTED in
+    elifecycle) printf "\xe2\x80\x89ELIFECYCLE\xe2\x80\x89 Command failed with exit code 1.\n" ;;
+    killed) exit 137 ;;
+    *) echo "Error: ERR_PNPM_EXECUTOR_LIFECYCLE_SCRIPT_FAILED" ;;
+  esac
   exit 1
 fi
 if [ -n "${STUB_PNPM_YAML:-}" ]; then
@@ -1049,12 +1056,14 @@ if out=$(repos STUB_PNPM_FAIL=1) || [[ $out != *"app: pnpm install --frozen-lock
 else
   ok "03-repos.sh reports a failed pnpm install as failed, not from an older inventory"
 fi
-repo_fixture app pnpm-lock.yaml
-if out=$(repos STUB_PNPM_NESTED=1) || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]]; then
-  bad "03-repos.sh reports a pnpm install as failed when only a nested pnpm skipped builds" "$out"
-else
-  ok "03-repos.sh reports a pnpm install as failed when only a nested pnpm skipped builds"
-fi
+for outer in pnpm-12 elifecycle killed; do
+  repo_fixture app pnpm-lock.yaml
+  if out=$(repos STUB_PNPM_NESTED=$outer) || [[ $out != *"app: pnpm install --frozen-lockfile failed"* ]]; then
+    bad "03-repos.sh reports a pnpm install as failed when only a nested pnpm skipped builds ($outer)" "$out"
+  else
+    ok "03-repos.sh reports a pnpm install as failed when only a nested pnpm skipped builds ($outer)"
+  fi
+done
 repo_fixture app pnpm-lock.yaml
 printf 'modulesDir: %s\n' "$T/home/pnpm-modules" >"$T/home/Workspace/app/pnpm-workspace.yaml"
 out=$(repos) && rc=0 || rc=$?
@@ -1064,18 +1073,26 @@ else
   ok "03-repos.sh reads the inventory in an absolute modules folder"
 fi
 # Inventories pnpm doesn't write: empty, a YAML flow list on the line after the
-# key, and one cut off part-way, which is neither JSON nor pnpm's YAML.
-for inv in empty next-line cut-off; do
+# key, a YAML block scalar, JSON that isn't an object or whose ignoredBuilds
+# isn't a list, one cut off part-way (neither JSON nor pnpm's YAML), and one
+# the box user can't read.
+for inv in empty next-line block-scalar null not-a-list cut-off unreadable; do
   repo_fixture app pnpm-lock.yaml
   mkdir -p "$T/home/Workspace/app/node_modules"
   f="$T/home/Workspace/app/node_modules/.modules.yaml"
   case $inv in
     empty) : >"$f" ;;
     next-line) printf 'layoutVersion: 5\nignoredBuilds:\n  [sharp]\n' >"$f" ;;
+    block-scalar) printf 'layoutVersion: 5\nignoredBuilds: |\n  - sharp\n' >"$f" ;;
+    null) echo null >"$f" ;;
+    not-a-list) echo '{"ignoredBuilds": false}' >"$f" ;;
     cut-off) printf '{"ignoredBuilds": ["sharp@0.33.0"' >"$f" ;;
+    unreadable) echo '{}' >"$f" && chmod 000 "$f" ;;
   esac
   out=$(repos STUB_PNPM_NOOP=1) && rc=0 || rc=$?
-  if [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): unknown, as node_modules/.modules.yaml couldn't be read"* ]] || [[ $out == *"==> Done"* ]]; then
+  if [ -r "$f" ] && [ "$inv" = unreadable ]; then
+    bad "03-repos.sh reports an inventory it can't read as unknown ($inv): the test can read a mode-000 file"
+  elif [ "$rc" -eq 0 ] || [[ $out != *"app (pnpm): unknown, as node_modules/.modules.yaml couldn't be read"* ]] || [[ $out == *"==> Done"* ]]; then
     bad "03-repos.sh reports an inventory it can't read as unknown ($inv)" "$out"
   else
     ok "03-repos.sh reports an inventory it can't read as unknown ($inv)"
@@ -1101,7 +1118,7 @@ else
   ok "03-repos.sh finishes a bun workspace with nothing listed, with a line to check it by hand"
 fi
 # What was skipped needs the owner, with the repo's pinned manager's command.
-for case in pnpm pnpm-pinned pnpm-modules-dir pnpm-yaml bun bun-pinned bun-workspace; do
+for case in pnpm pnpm-pinned pnpm-modules-dir pnpm-yaml bun bun-pinned bun-colour bun-workspace; do
   missing=
   case $case in
     pnpm) repo_fixture app pnpm-lock.yaml; out=$(repos STUB_PNPM_IGNORED='esbuild@0.25.0 sharp@0.33.0') && rc=0 || rc=$?
@@ -1121,6 +1138,9 @@ for case in pnpm pnpm-pinned pnpm-modules-dir pnpm-yaml bun bun-pinned bun-works
       out=$(repos STUB_BUN_UNTRUSTED=$'./node_modules/core-js @3.40.0\n » [postinstall]: node x') && rc=0 || rc=$?
       grep -q '^npx --yes bun@1.4.2 pm untrusted' "$LOG" || missing="pm untrusted not run with the pinned bun"
       want="app (bun): core-js@3.40.0. Approve the ones the owner trusts with: npx --yes bun@1.4.2 pm trust <pkg>" ;;
+    bun-colour) repo_fixture app bun.lock
+      out=$(repos STUB_BUN_UNTRUSTED=$'\e[2m./node_modules/core-js @3.40.0\e[0m\n \e[33m»\e[0m [postinstall]\e[2m:\e[0m node x') && rc=0 || rc=$?
+      want="app (bun): core-js@3.40.0. Approve the ones the owner trusts with: bun pm trust <pkg>" ;;
     bun) repo_fixture app bun.lock; out=$(repos STUB_BUN_UNTRUSTED=$'bun pm untrusted v1.4.2\n\n./node_modules/core-js @3.40.0\n » [postinstall]: node x\n\n./node_modules/protobufjs @7.4.0\n » [postinstall]: node y') && rc=0 || rc=$?
       want="app (bun): core-js@3.40.0, protobufjs@7.4.0. Approve the ones the owner trusts with: bun pm trust <pkg>" ;;
     bun-workspace) repo_fixture app bun.lock '{"workspaces": ["packages/*"]}'
@@ -1395,31 +1415,39 @@ else
   ok "push.sh leaves out a link to ~/.claude.json, without failing, when the file goes while it checks"
 fi
 
-# ~/.claude.json replaced while push.sh runs has another identity, but the
-# same name.
-push_fixture
-rm "$T/home/.claude.json"
-mkfifo "$T/home/.claude.json"
-(
-  exec 7>"$T/home/.claude.json"
-  rm -f "$T/home/.claude.json"
-  echo "{\"mcpServers\": {\"x\": {\"headers\": {\"K\": \"$SENTINEL\"}}}}" >"$T/home/.claude.json"
-  echo '{}' >&7
-  exec 7>&-
-) &
-writer=$!
-out=$(printf 'yes\n' | run timeout 30 bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
-kill "$writer" 2>/dev/null || true
-wait "$writer" || true
-c=$(ssh_call_with tar)
-members=
-[ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
-if [ -z "$c" ] || grep -q '^skills/good/leak' <<<"$members" ||
-  [[ $out != *"skills/good/leak: points into Claude Code's own state (~/.claude.json)"* ]]; then
-  bad "push.sh leaves out a link to ~/.claude.json replaced while it runs" "$out"$'\n'"$members"
-else
-  ok "push.sh leaves out a link to ~/.claude.json replaced while it runs"
-fi
+# ~/.claude.json replaced while push.sh runs has another identity, but resolves
+# to the same place: in the home directory, or the dotfiles copy it links to.
+for how in in-home linked; do
+  push_fixture
+  rm "$T/home/.claude.json"
+  f="$T/home/.claude.json"
+  if [ "$how" = linked ]; then
+    mkdir -p "$T/home/dotfiles"
+    f="$T/home/dotfiles/claude.json"
+    ln -s "$f" "$T/home/.claude.json"
+  fi
+  mkfifo "$f"
+  (
+    exec 7>"$f"
+    rm -f "$f"
+    echo "{\"mcpServers\": {\"x\": {\"headers\": {\"K\": \"$SENTINEL\"}}}}" >"$f"
+    echo '{}' >&7
+    exec 7>&-
+  ) &
+  writer=$!
+  out=$(printf 'yes\n' | run timeout 30 bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
+  kill "$writer" 2>/dev/null || true
+  wait "$writer" || true
+  c=$(ssh_call_with tar)
+  members=
+  [ -z "$c" ] || members=$(tar -tf "$T/ssh/$c.in" 2>/dev/null || true)
+  if [ -z "$c" ] || grep -q '^skills/good/leak' <<<"$members" ||
+    [[ $out != *"skills/good/leak: points into Claude Code's own state (~/.claude.json)"* ]]; then
+    bad "push.sh leaves out a link to ~/.claude.json replaced while it runs ($how)" "$out"$'\n'"$members"
+  else
+    ok "push.sh leaves out a link to ~/.claude.json replaced while it runs ($how)"
+  fi
+done
 
 push_fixture
 mkdir -p "$T/home/.claude/skills/cloud-box"
@@ -1437,16 +1465,21 @@ fi
 
 # Placeholders from docs name no file, so neither list asks for them to be fixed.
 push_fixture
+# The box skill's path loads there too, as 05-remote-control.sh installs it.
 cat >"$T/home/.claude/skills/good/paths.md" <<'MD'
-See ~/Workspace/<repo>/x.md, ~/.claude/skills/<name>/SKILL.md, ${HOME}/{a,b} and /Users/<you>/, and
-~/.codex/config.toml
+See ~/Workspace/<repo>/x.md, ~/.claude/skills/<name>/SKILL.md, ${HOME}/{a,b}, ~/$VAR/x,
+/Users/<you>/ and /Users/{you}/, and CFG=${CFG:-~/.config/tool/cfg}, the box skill at
+~/.claude/skills/cloud-box/SKILL.md, $HOME/.wacli/db and ~/.codex/config.toml
 MD
+echo "Or $T/home/<name>/x.md" >>"$T/home/.claude/skills/good/paths.md"
 echo "Notes in /Users/someone/notes.md" >"$T/home/.claude/skills/good/mac.md"
+echo 'afplay /Users/$USER/sounds/ding.aiff' >"$T/home/.claude/skills/good/hook.sh"
 out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) || true
 users=$(sed -n '/^Mention \/Users\//,/^$/p' <<<"$out")
-if [ "$(grep '^  skills/good/paths.md: ' <<<"$out")" != "  skills/good/paths.md: ~/.codex/config.toml" ]; then
+if [ "$(grep '^  skills/good/paths.md: ' <<<"$out")" != "  skills/good/paths.md: ~/.config/tool/cfg, \$HOME/.wacli/db, ~/.codex/config.toml" ]; then
   bad "push.sh lists a real path a copied file names, and no placeholder" "$out"
-elif grep -qx '  skills/good/paths.md' <<<"$users" || ! grep -qx '  skills/good/mac.md' <<<"$users"; then
+elif grep -qx '  skills/good/paths.md' <<<"$users" || ! grep -qx '  skills/good/mac.md' <<<"$users" ||
+  ! grep -qx '  skills/good/hook.sh' <<<"$users"; then
   bad "push.sh lists a file for a /Users/ path, not for a /Users/ placeholder" "$out"
 else
   ok "push.sh lists the real paths copied files name, and no placeholder"
@@ -1718,10 +1751,10 @@ if [ "$(base_done)" != "==> Done. Next: 02-tailscale-lockdown.sh up" ]; then
 else
   ok "01-base.sh's closing line names the lockdown next on a new box"
 fi
-if [ "$(base_done closed)" != "==> Done. The base is up to date. The lockdown has closed public SSH. Next: 06-handover.sh if the box is for someone else, otherwise nothing" ]; then
-  bad "01-base.sh's closing line names the handover, if any, after the lockdown" "$(base_done closed)"
+if [ "$(base_done closed)" != "==> Done. The base is up to date. The lockdown has closed public SSH. Next: carry on from the README step you had reached (06-handover.sh comes last, and only if the box is for someone else)" ]; then
+  bad "01-base.sh's closing line sends the reader back to their README step after the lockdown" "$(base_done closed)"
 else
-  ok "01-base.sh's closing line names the handover, if any, after the lockdown"
+  ok "01-base.sh's closing line sends the reader back to their README step after the lockdown"
 fi
 if [ "$(base_done closed handed-over)" != "==> Done. The base is up to date. This box has been handed over, so nothing comes next" ]; then
   bad "01-base.sh's closing line names no next step after the handover" "$(base_done closed handed-over)"
