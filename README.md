@@ -356,7 +356,7 @@ runuser -l <box user> -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) /opt/cloud-box/scri
 | `scripts/02-tailscale-lockdown.sh close` | root                                         | the owner's laptop connected over the tailnet            |
 | `scripts/06-handover.sh`                 | root                                         | a confirmed close                                        |
 
-`scripts/lib.sh` is sourced by the others: it reads and checks the inputs. `skills/cloud-box/SKILL.md` is the box skill, which `05-remote-control.sh` installs for the box user on every run, replacing one of the same name. `tests/run.sh` tests the checks, the laptop script, the vault script and the key and lockdown handling without root, network or a server.
+`scripts/lib.sh` is sourced by the others: it reads and checks the inputs. `skills/cloud-box/SKILL.md` is the box skill, which `05-remote-control.sh` installs for the box user on every run, replacing one of the same name. Its first-vault steps source `lib.sh` as the box user and call `read_inputs` to check a new `VAULTS` value, so `read_inputs` must change nothing on the box. `tests/run.sh` tests the checks, the laptop script, the vault script and the key and lockdown handling without root, network or a server.
 
 ## Optional scripts
 
