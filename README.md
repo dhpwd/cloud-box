@@ -202,7 +202,7 @@ It copies from the laptop's `~/.claude/` into the box user's: `CLAUDE.md`, `sett
 
 It needs `ssh` and `python3` on the laptop, and `git` only to copy the git identity: without `git` it says the identity is skipped and sends the rest. A Mac has `python3` once Apple's command line tools are installed (`xcode-select --install`).
 
-**What is not copied:** the Claude sign-in, `~/.claude.json` (only the chosen connectors' definitions cross), session history and auto memory (`~/.claude/projects`), plugins, shell and Claude history, anything under `~/.ssh`, servers registered for one project, env files and folders with no git remote. Connectors added in claude.ai follow the Claude sign-in and need nothing copied.
+**What is not copied:** the Claude sign-in, `~/.claude.json` (only the chosen connectors' definitions cross), session history and auto memory (`~/.claude/projects`), plugins, shell and Claude history, anything under `~/.ssh`, servers registered for one project, a skill named `cloud-box` (05 installs the box's own), env files and folders with no git remote. Connectors added in claude.ai follow the Claude sign-in and need nothing copied.
 
 **The copy lines,** from the laptop, for env files, folders with no git remote that aren't vaults in `VAULTS`, and each vault's `.claude` folder. They are copied once, at setup:
 
