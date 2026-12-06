@@ -1910,14 +1910,16 @@ for mode in full unread; do
   # shellcheck disable=SC2217 # sleep is meant not to read
   sleep 30 <"$T/errpipe" &
   holder=$!
-  # The first yes waits for the pipe to be in state, at most 20 seconds, so a
-  # test that fails before then can't hang the suite.
-  { for _ in $(seq 200); do [ -e "$T/pipe-ready-$mode" ] && break; sleep 0.1; done; echo yes; sleep 4; } |
+  # Bounded, so a check that fails before the pipe is ready can't hang the
+  # suite, and with no yes unless it is ready, so it can't pass either.
+  { for _ in $(seq 200); do [ -e "$T/pipe-ready-$mode" ] && break; sleep 0.1; done
+    [ ! -e "$T/pipe-ready-$mode" ] || echo yes
+    sleep 4; } |
     run STUB_UID=0 STUB_UFW_SLOW=1 REVERT_AFTER=1 bash "$REPO/scripts/02-tailscale-lockdown.sh" close 2>"$T/errpipe" >"$T/close-$mode.out" &
   close_pid=$!
   # Stderr is opened before stdout, so the output file shows the close holds
   # the pipe. The reader stays until then, or the close waits on the open for good.
-  for _ in $(seq 40); do
+  for _ in $(seq 100); do
     [ -e "$T/close-$mode.out" ] && break
     sleep 0.1
   done
