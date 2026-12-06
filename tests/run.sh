@@ -1972,6 +1972,8 @@ for n in (4096, 1):
   # A close still waiting to open the pipe would wait for good once the reader
   # goes.
   [ -n "$opened" ] || kill "$close_pid" 2>/dev/null || true
+  # Drained even when the lock is already free: the pipeline's own shell writes
+  # bash's "Killed" notice for the close to this pipe, and blocks on a full one.
   timeout 3 cat "$T/errpipe" >/dev/null 2>&1 || true
   kill "$holder" 2>/dev/null || true
   wait "$close_pid" 2>/dev/null || true
