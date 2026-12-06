@@ -244,7 +244,7 @@ revert_close() {
   # Reported only once the undo is done. The journal keeps the result after an
   # explicit no, when there is no close left to tell.
   timeout 5 logger -t cloud-box "$msg" 2>/dev/null || true
-  [ -z "$stopped" ] || tell_close "!! ${after}s ran out, so the close was stopped and undone"
+  [ -z "$stopped" ] || tell_close "!! ${after}s ran out, so the close was stopped"
   tell_close "!! $msg"
 }
 
