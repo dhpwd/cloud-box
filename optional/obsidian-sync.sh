@@ -39,13 +39,17 @@ UNITS="$HOME/.config/systemd/user"
 # nothing else.
 STARTED="$HOME/.config/obsidian-sync/started"
 
+# Names each unit for a folder not in VAULTS, and lists those folders in
+# STRAY_DIRS.
 note_stray_units() {
   local u d f
+  STRAY_DIRS=()
   while read -r u _; do
     d=${u#obsidian-sync@}
     d=${d%.service}
-    in_list "$d" ${VAULT_DIRS[@]+"${VAULT_DIRS[@]}"} ||
-      echo "    note: $u is set up but not in VAULTS, and an enabled one starts again at boot. To remove it: systemctl --user disable --now $u"
+    in_list "$d" ${VAULT_DIRS[@]+"${VAULT_DIRS[@]}"} && continue
+    echo "    note: $u is set up but not in VAULTS, and an enabled one starts again at boot. To remove it: systemctl --user disable --now $u"
+    STRAY_DIRS+=("$d")
   done < <(
     {
       systemctl --user list-units 'obsidian-sync@*' --all --plain --no-legend 2>/dev/null
@@ -250,6 +254,15 @@ fi
 # refuses without exiting, so a new sign-in reaches it only through a restart.
 # The file's time, never its content.
 signed_in_at=$(stat -c %Y "${XDG_CONFIG_HOME:-$HOME/.config}/obsidian-headless/auth_token" 2>/dev/null || echo 0)
+started_after_sign_in() { # unit
+  local since
+  since=$(systemctl --user show -p ActiveEnterTimestamp --value --timestamp=unix "$1")
+  since=${since#@}
+  [[ $since =~ ^[0-9]+$ ]] || since=0
+  # Both times are whole seconds, so a start in the same second as the
+  # sign-in counts as before it.
+  [ "$since" -gt "$signed_in_at" ]
+}
 
 mkdir -p "$STARTED"
 started=
@@ -262,13 +275,8 @@ for dir in "${VAULT_DIRS[@]}"; do
     why="it is new, or its link, the client or the unit file changed"
   elif ! systemctl --user is-active --quiet "$unit"; then
     why="it wasn't running"
-  else
-    since=$(systemctl --user show -p ActiveEnterTimestamp --value --timestamp=unix "$unit")
-    since=${since#@}
-    [[ $since =~ ^[0-9]+$ ]] || since=0
-    # Both times are whole seconds, so a start in the same second as the
-    # sign-in counts as before it.
-    [ "$since" -gt "$signed_in_at" ] || why="the owner signed in to Obsidian since it started"
+  elif ! started_after_sign_in "$unit"; then
+    why="the owner signed in to Obsidian since it started"
   fi
   if [ -z "$why" ]; then
     echo "==> $dir: running, unchanged"
@@ -282,17 +290,51 @@ done
 
 note_stray_units
 
+# A sync for a folder not in VAULTS, such as one a session added with the box
+# skill's steps, restarts for the same reasons, but its link isn't this
+# script's to track. Only a running one is restarted: one the owner stopped
+# stays stopped, and none is ever enabled or started.
+restarted_strays=()
+for dir in ${STRAY_DIRS[@]+"${STRAY_DIRS[@]}"}; do
+  [[ $dir =~ ^[A-Za-z0-9._-]+$ && $dir != . && $dir != *..* ]] || continue
+  [ -d "$WORKSPACE/$dir" ] || continue
+  unit="obsidian-sync@$dir.service"
+  systemctl --user is-active --quiet "$unit" || continue
+  stamp="$STARTED/$dir.started"
+  if [ "$(cat "$stamp" 2>/dev/null)" != "$OBSIDIAN_HEADLESS_VERSION" ]; then
+    why="it is new, or the client or the unit file changed"
+  elif ! started_after_sign_in "$unit"; then
+    why="the owner signed in to Obsidian since it started"
+  else
+    continue
+  fi
+  echo "==> $dir (not in VAULTS): (re)starting its sync – $why"
+  systemctl --user restart "$unit"
+  printf '%s\n' "$OBSIDIAN_HEADLESS_VERSION" >"$stamp"
+  restarted_strays+=("$dir")
+  started=1
+done
+
 if [ -n "$started" ]; then
   echo "==> Waiting ${SETTLE_SECONDS}s, then checking each sync stayed up"
   sleep "$SETTLE_SECONDS"
 fi
 
 down=0
-for i in "${!VAULT_DIRS[@]}"; do
-  dir=${VAULT_DIRS[$i]}
+checked=("${VAULT_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"})
+for i in "${!checked[@]}"; do
+  dir=${checked[$i]}
   unit="obsidian-sync@$dir.service"
+  # A folder not in VAULTS has no remote vault name here.
+  if [ "$i" -lt ${#VAULT_DIRS[@]} ]; then
+    up="${VAULT_NAMES[$i]}, active"
+    vault_gone="The remote vault ${VAULT_NAMES[$i]} was deleted or renamed in Obsidian Sync. Fix its entry in VAULTS, then run this again."
+  else
+    up=active
+    vault_gone="The remote vault linked at $WORKSPACE/$dir was deleted or renamed in Obsidian Sync."
+  fi
   if systemctl --user is-active --quiet "$unit"; then
-    echo "    $dir ($WORKSPACE/$dir): ${VAULT_NAMES[$i]}, active"
+    echo "    $dir ($WORKSPACE/$dir): $up"
     continue
   fi
   down=1
@@ -308,7 +350,7 @@ for i in "${!VAULT_DIRS[@]}"; do
       echo "   Owner's step: the Obsidian Sync subscription has expired. Renew it in Obsidian's account settings, then run this again." >&2
       ;;
     *"no longer exists"* | *"Vault not found"*)
-      echo "   The remote vault ${VAULT_NAMES[$i]} was deleted or renamed in Obsidian Sync. Fix its entry in VAULTS, then run this again." >&2
+      echo "   $vault_gone" >&2
       ;;
     *"Encryption key not found"*)
       echo "   The vault's stored encryption key is missing. Unlink it, then run this again and the owner types the encryption password:" >&2

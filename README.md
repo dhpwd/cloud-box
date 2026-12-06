@@ -309,7 +309,7 @@ Every Remote Control server opens one session in its repo or vault the first tim
 
 As root, add it to `REPOS` or `VAULTS` (and `RC_REPOS`, if that is set) in `/opt/cloud-box/box.env`. Then, as the box user: for a repo, `03-repos.sh`. For a vault, `optional/obsidian-sync.sh` in a box-user session on the owner's laptop, where the owner pastes the commands and types an end-to-end encrypted vault's password. It links only the new vault and starts its sync. Then its `.claude` copy line from step 5. Then the trust step for the new repo or vault, and `05-remote-control.sh`. The servers and syncs already running are left alone. For an owner who doesn't use a terminal, a helper does it on a call, sending each command for the owner to paste (see below).
 
-A session on the box can also add a folder, or a vault once one already syncs, for the Claude apps without root: the box skill has the steps. Such a folder isn't in `box.env`, so `05-remote-control.sh` and `optional/obsidian-sync.sh` name its unit in their "not in RC_REPOS" or "not in VAULTS" note and leave it running.
+A session on the box can also add a folder, or a vault once one already syncs, for the Claude apps without root: the box skill has the steps. Such a folder isn't in `box.env`, so `05-remote-control.sh` and `optional/obsidian-sync.sh` name its unit in their "not in RC_REPOS" or "not in VAULTS" note. If it is running, they restart it with the others after a new Obsidian sign-in, a client update or a change to the server settings – except a server in a folder with no commit under `RC_SPAWN=worktree`, which would fail to start, so `05-remote-control.sh` leaves it running and names it.
 
 ## If a setup is interrupted
 

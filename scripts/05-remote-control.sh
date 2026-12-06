@@ -127,11 +127,33 @@ for i in "${!RC_DIRS[@]}"; do
   started=1
 done
 
+# A server for a folder not in RC_REPOS, such as one a session added with the
+# box skill's steps, restarts by the same comparison, so the template's flags
+# reach it too. Only a running one is restarted: one the owner stopped stays
+# stopped, and none is ever enabled or started.
+restarted_strays=()
 while read -r u _; do
   r=${u#claude-rc@}
   r=${r%.service}
-  in_list "$r" "${RC_DIRS[@]}" ||
-    echo "    note: claude-rc@$r is set up but not in RC_REPOS, and an enabled one starts again at boot. To remove it: systemctl --user disable --now claude-rc@$r"
+  in_list "$r" "${RC_DIRS[@]}" && continue
+  echo "    note: claude-rc@$r is set up but not in RC_REPOS, and an enabled one starts again at boot. To remove it: systemctl --user disable --now claude-rc@$r"
+  [[ $r =~ ^[A-Za-z0-9._-]+$ && $r != . && $r != *..* ]] || continue
+  [ -d "$HOME/Workspace/$r" ] || continue
+  unit="claude-rc@$r.service"
+  systemctl --user is-active --quiet "$unit" || continue
+  want="claude remote-control $flags --name $r"
+  [ ! -f "$conf/$r.json" ] || want+=" --settings $conf/$r.json"
+  pid=$(systemctl --user show -p MainPID --value "$unit")
+  have=$(ps -ww -o args= -p "$pid" 2>/dev/null || true)
+  [ "$have" != "$want" ] || continue
+  if [ "$RC_SPAWN" = worktree ] && ! git -C "$HOME/Workspace/$r" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    echo "    note: claude-rc@$r keeps its earlier settings until its next start, where it fails: RC_SPAWN=worktree needs a git repository with a commit in ~/Workspace/$r. Make a first commit there and run this again, or remove it: systemctl --user disable --now claude-rc@$r"
+    continue
+  fi
+  echo "==> $r (not in RC_REPOS): settings changed – restarting its server. Its open sessions stop until each is next opened in the app, and a turn running now is lost"
+  systemctl --user restart "$unit"
+  restarted_strays+=("$r")
+  started=1
 done < <(
   {
     systemctl --user list-units 'claude-rc@*' --all --plain --no-legend 2>/dev/null
@@ -148,7 +170,7 @@ if [ -n "$started" ]; then
 fi
 
 down=0
-for r in "${RC_DIRS[@]}"; do
+for r in "${RC_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"}; do
   unit="claude-rc@$r.service"
   if systemctl --user is-active --quiet "$unit"; then
     echo "    $r: active"
