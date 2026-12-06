@@ -62,13 +62,13 @@ A folder or vault added this way isn't in `box.env`, so `05-remote-control.sh` a
 
 ## A new Obsidian vault
 
-These steps are checked against the Obsidian client's own help but not yet run against an account. If one fails, stop and tell the owner what it printed. If `OBSIDIAN_AUTH_TOKEN` is set in your environment, put `env -u OBSIDIAN_AUTH_TOKEN` in front of every `ob` command: the sync service ignores it and uses the box's stored sign-in.
+These steps are checked against the Obsidian client's own help but not yet run against an account. If one fails, stop and tell the owner what it printed. Put `env -u OBSIDIAN_AUTH_TOKEN` in front of every `ob` command, yours and the owner's: the sync service ignores that variable and uses the box's stored sign-in.
 
-First the owner creates the vault in Obsidian Sync on their laptop, unless it exists (Obsidian → Settings → Sync → create a new remote vault), and tells you its exact name. Choose a `<dir>` that doesn't exist under `~/Workspace` yet.
+First the owner creates the vault in Obsidian Sync on their laptop, unless it exists (Obsidian → Settings → Sync → create a new remote vault), and tells you its exact name. For a new link, choose a `<dir>` that doesn't exist under `~/Workspace` yet.
 
 If `~/.config/systemd/user/obsidian-sync@.service` is missing or `command -v ob` finds nothing, no vault syncs on this box yet: Obsidian's client isn't installed and the box isn't signed in to Obsidian. Don't install a client or run `ob login` yourself: walk the owner through "The first vault" below. Otherwise:
 
-1. `ob sync-list-remote` lists the account's remote vaults with their IDs. If `ob sync-list-local` already lists the vault's ID, stop and tell the owner which folder it syncs to
+1. `ob sync-list-remote` lists the account's remote vaults with their IDs. If more than one has the owner's name, show them the IDs and let them choose. If `ob sync-list-local` already lists the vault's ID or the `~/Workspace/<dir>` path, stop and tell the owner what it shows
 2. Ask the owner whether the vault uses end-to-end encryption. If it does, the owner runs the line below in their own box-user session and types the encryption password when it asks. If it doesn't, run it yourself:
 
 ```bash
@@ -83,11 +83,11 @@ ob sync-setup --vault "<ID>" --path ~/Workspace/<dir> --device-name "Cloud box"
 
 Guide the owner one command at a time, as under "What needs the owner":
 
-1. If `<spawn mode>` is `worktree` and `box.env` names no folder in `RC_REPOS` (the line is missing, commented out or empty), stop and tell the owner: listing a vault in `box.env` would make every build script refuse to run, because worktree mode needs a git repository and a vault has none
-2. As root, the owner adds the vault to `box.env`. Read the current value with `grep -E '^[[:space:]]*(export[[:space:]]+)?VAULTS=' /opt/cloud-box/box.env` and keep any entry already in it, separated by `;`. If a name holds `'`, walk them through `nano /opt/cloud-box/box.env` instead:
+1. Read the current value, the first line `grep -m1 -E '^[[:space:]]*(export[[:space:]]+)?VAULTS=' /opt/cloud-box/box.env` prints. If it already names this vault, a first-vault run stopped part-way: keep its entry and folder and go to step 3. Otherwise the new value is its entries plus `<dir>=<remote vault name>`, separated by `;`. Check the build scripts accept it, with the new value in place of the placeholder: `VAULTS='<new value>' bash -c '. /opt/cloud-box/scripts/lib.sh && read_inputs' && echo ok`. If it doesn't print ok, stop and tell the owner what it printed: with that value in `box.env`, every build script would refuse to run
+2. As root, the owner writes the new value to `box.env`. If a name holds `'`, walk them through `nano /opt/cloud-box/box.env` instead:
 
 ```bash
-sed -i -E '/^[[:space:]]*(export[[:space:]]+)?VAULTS=/d' /opt/cloud-box/box.env; echo 'VAULTS="<dir>=<remote vault name>"' >>/opt/cloud-box/box.env; grep '^VAULTS=' /opt/cloud-box/box.env
+sed -i -E '/^[[:space:]]*(export[[:space:]]+)?VAULTS=/d' /opt/cloud-box/box.env; echo 'VAULTS="<new value>"' >>/opt/cloud-box/box.env; grep '^VAULTS=' /opt/cloud-box/box.env
 ```
 
 3. In their own box-user session, the owner runs `/opt/cloud-box/optional/obsidian-sync.sh`, which installs the client and stops for the sign-in
