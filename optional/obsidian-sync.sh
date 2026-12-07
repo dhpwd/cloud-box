@@ -327,13 +327,21 @@ checked=("${VAULT_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"})
 for i in "${!checked[@]}"; do
   dir=${checked[$i]}
   unit="obsidian-sync@$dir.service"
-  # A folder not in VAULTS has no remote vault name here.
+  # A folder not in VAULTS has no remote vault name here. A later run restarts
+  # and checks its sync only while it is running, so a down one's report names
+  # no rerun.
   if [ "$i" -lt ${#VAULT_DIRS[@]} ]; then
     up="${VAULT_NAMES[$i]}, active"
     vault_gone="The remote vault ${VAULT_NAMES[$i]} was deleted or renamed in Obsidian Sync. Fix its entry in VAULTS, then run this again."
+    stray=
+    rerun=", then run this again"
+    retry=
   else
     up=active
     vault_gone="The remote vault linked at $WORKSPACE/$dir was deleted or renamed in Obsidian Sync."
+    stray=1
+    rerun=
+    retry="   $dir isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status obsidian-sync@$dir.service"
   fi
   if systemctl --user is-active --quiet "$unit"; then
     echo "    $dir ($WORKSPACE/$dir): $up"
@@ -349,14 +357,26 @@ for i in "${!checked[@]}"; do
   cause=$(grep -E 'subscription to Obsidian Sync has expired|no longer exists|Vault not found|Encryption key not found|Another sync instance|No account logged in|Failed to authenticate' <<<"$log" | tail -1 || true)
   case $cause in
     *"subscription to Obsidian Sync has expired"*)
-      echo "   Owner's step: the Obsidian Sync subscription has expired. Renew it in Obsidian's account settings, then run this again." >&2
+      echo "   Owner's step: the Obsidian Sync subscription has expired. Renew it in Obsidian's account settings$rerun." >&2
       ;;
     *"no longer exists"* | *"Vault not found"*)
       echo "   $vault_gone" >&2
+      # Retrying never brings back a deleted remote vault, and the note above
+      # names how to remove a sync not in VAULTS.
+      retry=
       ;;
     *"Encryption key not found"*)
-      echo "   The vault's stored encryption key is missing. Unlink it, then run this again and the owner types the encryption password:" >&2
-      echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
+      if [ -n "$stray" ]; then
+        # A run links only VAULTS entries, so the owner relinks this one.
+        vault_id=$(jq -r --arg p "$WORKSPACE/$dir" '.vaults[] | select(.path == $p) | .id' <<<"$local_links" | head -1)
+        echo "   The vault's stored encryption key is missing. The owner relinks it in their own box-user session and types the encryption password when asked (the box skill's \"A new Obsidian vault\", step 2):" >&2
+        echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
+        echo "     ob sync-setup --vault \"${vault_id:-<ID>}\" --path $WORKSPACE/$dir --device-name \"Cloud box\"" >&2
+        [ -n "$vault_id" ] || echo "   ob sync-list-remote lists the vault IDs." >&2
+      else
+        echo "   The vault's stored encryption key is missing. Unlink it, then run this again and the owner types the encryption password:" >&2
+        echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
+      fi
       ;;
     *"Another sync instance"*)
       echo "   Another ob sync is running for this vault. Find it with: pgrep -af 'ob sync'" >&2
@@ -370,6 +390,7 @@ for i in "${!checked[@]}"; do
       echo "   Then: ob sync-status --path $WORKSPACE/$dir" >&2
       ;;
   esac
+  [ -z "$retry" ] || echo "$retry" >&2
 done
 [ "$down" -eq 0 ] || exit 1
 

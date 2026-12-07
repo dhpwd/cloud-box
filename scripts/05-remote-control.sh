@@ -184,25 +184,40 @@ for r in "${RC_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"}; do
     continue
   fi
   down=1
+  # A later run restarts and checks a server not in RC_REPOS only while it is
+  # running, so a down one's report names no rerun.
+  stray=
+  rerun=", then run this again"
+  if ! in_list "$r" "${RC_DIRS[@]}"; then
+    stray=1
+    rerun=
+  fi
   log=$(journalctl --user -u "$unit" -n 30 --no-pager -o cat 2>/dev/null || true)
   echo "!! $r: not active" >&2
   case $log in
     *"Workspace not trusted"* | *"Enable Remote Control?"*)
       echo "   The trust step was missed for $r. As $BOX_USER, in a terminal:" >&2
       echo "     cd ~/Workspace/$r && claude remote-control --no-create-session-in-dir --spawn $RC_SPAWN" >&2
-      echo "   answer y to each question, wait until it says it is running, press Ctrl+C, then run this again." >&2
+      if [ -n "$stray" ]; then
+        echo "   answer y to each question, wait until it says it is running, then press Ctrl+C." >&2
+      else
+        echo "   answer y to each question, wait until it says it is running, press Ctrl+C, then run this again." >&2
+      fi
       ;;
     *"disabled by your organization's policy"*)
       echo "   Owner's step: Remote Control is off for the owner's Claude organisation. An Owner of it turns on" >&2
-      echo "   the Remote Control toggle at https://claude.ai/admin-settings/claude-code, then run this again." >&2
+      echo "   the Remote Control toggle at https://claude.ai/admin-settings/claude-code$rerun." >&2
       ;;
     *)
       echo "   The last lines of its journal:" >&2
       printf '%s\n' "$log" | sed 's/^/     /' >&2
-      echo "   First try the trust step for $r (README, step 6), then run this again. Then: claude doctor" >&2
+      echo "   First try the trust step for $r (README, step 6)$rerun. Then: claude doctor" >&2
       echo "   (the server's standard output goes nowhere, so a question it asked there is not in the journal)" >&2
       ;;
   esac
+  if [ -n "$stray" ]; then
+    echo "   $r isn't in RC_REPOS, so running this again skips it while it is down. Its server retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status claude-rc@$r.service" >&2
+  fi
 done
 [ "$down" -eq 0 ] || exit 1
 
