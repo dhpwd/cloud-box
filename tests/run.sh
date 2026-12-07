@@ -63,12 +63,10 @@ case $1 in
     [ -z "${STUB_OB_REFUSED:-}" ] || { echo "Failed to list vaults: Error: HTTP Error 401" >&2; exit 1; }
     cat "$STUB_DIR/ob-remote.json" ;;
   sync-list-local)
-    sep=; printf "{\"vaults\":["
     for f in "$st"/links/*; do
       [ -f "$f" ] || continue
-      printf "%s{\"id\":\"%s\",\"path\":\"%s\",\"host\":\"sync-1.obsidian.md\"}" "$sep" "${f##*/}" "$(cat "$f")"; sep=,
-    done
-    printf "]}\n" ;;
+      jq -n --arg id "${f##*/}" --arg path "$(cat "$f")" "{id: \$id, path: \$path, host: \"sync-1.obsidian.md\"}"
+    done | jq -cs "{vaults: .}" ;;
   sync-setup)
     shift; id=; path=
     while [ $# -gt 0 ]; do case $1 in --vault) id=$2; shift 2 ;; --path) path=$2; shift 2 ;; *) shift ;; esac; done
@@ -1230,6 +1228,12 @@ ob_stray_down "obsidian-sync.sh names the relink, and where to find the vault's 
 ob_stray_stays_down
 printf '%s' "$T/home/Workspace/side" >"$T/ob/links/id-\$(touch pwned)"
 ob_stray_down "obsidian-sync.sh prints no linked vault ID that isn't safe to paste for a missing encryption key on a restarted sync not in VAULTS" \
+  "Encryption key not found. Run setup again." \
+  "     ob sync-setup --vault \"<ID>\" --path $T/home/Workspace/side --device-name \"Cloud box\"
+   ob sync-list-remote lists the vault IDs."
+ob_stray_stays_down
+printf '%s' "$T/home/Workspace/side" >"$T/ob/links/id-side"$'\n'"backup"
+ob_stray_down "obsidian-sync.sh prints no part of a linked vault ID that holds a newline for a missing encryption key on a restarted sync not in VAULTS" \
   "Encryption key not found. Run setup again." \
   "     ob sync-setup --vault \"<ID>\" --path $T/home/Workspace/side --device-name \"Cloud box\"
    ob sync-list-remote lists the vault IDs."

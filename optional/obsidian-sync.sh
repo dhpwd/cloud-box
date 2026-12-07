@@ -369,10 +369,9 @@ for i in "${!checked[@]}"; do
         echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
       else
         # A run links only VAULTS entries, so the owner relinks this one.
-        vault_id=$(jq -r --arg p "$WORKSPACE/$dir" '.vaults[] | select(.path == $p) | .id' <<<"$local_links" | head -1)
         # ob takes a link's ID from its config folder's name, which can be
-        # anything, and the owner pastes the line below.
-        [[ $vault_id =~ ^[A-Za-z0-9._-]+$ ]] || vault_id=
+        # anything, newlines included, and the owner pastes the line below.
+        vault_id=$(jq -r --arg p "$WORKSPACE/$dir" 'first(.vaults[] | select(.path == $p)) | .id | select(test("\\A[A-Za-z0-9._-]+\\z"))' <<<"$local_links")
         echo "   The vault's stored encryption key is missing. The owner relinks it in their own box-user session and types the encryption password when asked (the box skill's \"A new Obsidian vault\", step 2):" >&2
         echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
         echo "     ob sync-setup --vault \"${vault_id:-<ID>}\" --path $WORKSPACE/$dir --device-name \"Cloud box\"" >&2
