@@ -329,7 +329,7 @@ for i in "${!checked[@]}"; do
   unit="obsidian-sync@$dir.service"
   # A folder not in VAULTS has no remote vault name here. A later run restarts
   # and checks its sync only while it is running, so a down one's report names
-  # no rerun.
+  # no rerun outside the sign-in steps, which the syncs in VAULTS need.
   if [ "$i" -lt ${#VAULT_DIRS[@]} ]; then
     up="${VAULT_NAMES[$i]}, active"
     vault_gone="The remote vault ${VAULT_NAMES[$i]} was deleted or renamed in Obsidian Sync. Fix its entry in VAULTS, then run this again."
@@ -370,6 +370,9 @@ for i in "${!checked[@]}"; do
       else
         # A run links only VAULTS entries, so the owner relinks this one.
         vault_id=$(jq -r --arg p "$WORKSPACE/$dir" '.vaults[] | select(.path == $p) | .id' <<<"$local_links" | head -1)
+        # ob takes a link's ID from its config folder's name, which can be
+        # anything, and the owner pastes the line below.
+        [[ $vault_id =~ ^[A-Za-z0-9._-]+$ ]] || vault_id=
         echo "   The vault's stored encryption key is missing. The owner relinks it in their own box-user session and types the encryption password when asked (the box skill's \"A new Obsidian vault\", step 2):" >&2
         echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
         echo "     ob sync-setup --vault \"${vault_id:-<ID>}\" --path $WORKSPACE/$dir --device-name \"Cloud box\"" >&2
