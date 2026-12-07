@@ -186,11 +186,11 @@ for r in "${RC_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"}; do
   down=1
   # A later run restarts and checks a server not in RC_REPOS only while it is
   # running, so a down one's report names no rerun.
-  stray=
   rerun=", then run this again"
+  retry=
   if ! in_list "$r" "${RC_DIRS[@]}"; then
-    stray=1
     rerun=
+    retry="   $r isn't in RC_REPOS, so running this again skips it while it is down. Its server retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status $unit"
   fi
   log=$(journalctl --user -u "$unit" -n 30 --no-pager -o cat 2>/dev/null || true)
   echo "!! $r: not active" >&2
@@ -198,10 +198,10 @@ for r in "${RC_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"}; do
     *"Workspace not trusted"* | *"Enable Remote Control?"*)
       echo "   The trust step was missed for $r. As $BOX_USER, in a terminal:" >&2
       echo "     cd ~/Workspace/$r && claude remote-control --no-create-session-in-dir --spawn $RC_SPAWN" >&2
-      if [ -n "$stray" ]; then
-        echo "   answer y to each question, wait until it says it is running, then press Ctrl+C." >&2
-      else
+      if [ -n "$rerun" ]; then
         echo "   answer y to each question, wait until it says it is running, press Ctrl+C, then run this again." >&2
+      else
+        echo "   answer y to each question, wait until it says it is running, then press Ctrl+C." >&2
       fi
       ;;
     *"disabled by your organization's policy"*)
@@ -215,9 +215,7 @@ for r in "${RC_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"}; do
       echo "   (the server's standard output goes nowhere, so a question it asked there is not in the journal)" >&2
       ;;
   esac
-  if [ -n "$stray" ]; then
-    echo "   $r isn't in RC_REPOS, so running this again skips it while it is down. Its server retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status claude-rc@$r.service" >&2
-  fi
+  [ -z "$retry" ] || echo "$retry" >&2
 done
 [ "$down" -eq 0 ] || exit 1
 

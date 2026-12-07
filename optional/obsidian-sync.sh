@@ -333,15 +333,13 @@ for i in "${!checked[@]}"; do
   if [ "$i" -lt ${#VAULT_DIRS[@]} ]; then
     up="${VAULT_NAMES[$i]}, active"
     vault_gone="The remote vault ${VAULT_NAMES[$i]} was deleted or renamed in Obsidian Sync. Fix its entry in VAULTS, then run this again."
-    stray=
     rerun=", then run this again"
     retry=
   else
     up=active
     vault_gone="The remote vault linked at $WORKSPACE/$dir was deleted or renamed in Obsidian Sync."
-    stray=1
     rerun=
-    retry="   $dir isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status obsidian-sync@$dir.service"
+    retry="   $dir isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status $unit"
   fi
   if systemctl --user is-active --quiet "$unit"; then
     echo "    $dir ($WORKSPACE/$dir): $up"
@@ -366,16 +364,16 @@ for i in "${!checked[@]}"; do
       retry=
       ;;
     *"Encryption key not found"*)
-      if [ -n "$stray" ]; then
+      if [ -n "$rerun" ]; then
+        echo "   The vault's stored encryption key is missing. Unlink it, then run this again and the owner types the encryption password:" >&2
+        echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
+      else
         # A run links only VAULTS entries, so the owner relinks this one.
         vault_id=$(jq -r --arg p "$WORKSPACE/$dir" '.vaults[] | select(.path == $p) | .id' <<<"$local_links" | head -1)
         echo "   The vault's stored encryption key is missing. The owner relinks it in their own box-user session and types the encryption password when asked (the box skill's \"A new Obsidian vault\", step 2):" >&2
         echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
         echo "     ob sync-setup --vault \"${vault_id:-<ID>}\" --path $WORKSPACE/$dir --device-name \"Cloud box\"" >&2
         [ -n "$vault_id" ] || echo "   ob sync-list-remote lists the vault IDs." >&2
-      else
-        echo "   The vault's stored encryption key is missing. Unlink it, then run this again and the owner types the encryption password:" >&2
-        echo "     ob sync-unlink --path $WORKSPACE/$dir" >&2
       fi
       ;;
     *"Another sync instance"*)

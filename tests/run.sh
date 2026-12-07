@@ -608,27 +608,30 @@ else
   ok "$name"
 fi
 
-rc_strays old
-mkdir -p "$T/active" "$T/stays-down"
-touch "$T/active/claude-rc@app.service" "$T/active/claude-rc@old.service" "$T/stays-down/claude-rc@old.service"
-unit_args claude-rc@old.service "claude remote-control --spawn same-dir --capacity 4 --name old"
-if out=$(rc_unchanged "$NO_SLEEP" STUB_ACTIVE=no STUB_RC_UNITS="claude-rc@old.service:active" STUB_JOURNAL="Error: Workspace not trusted"); then
+# A restarted server not in RC_REPOS that stays down, with the journal given.
+# A later run skips it while it is down, so its report names no rerun and ends
+# by saying it retries by itself.
+rc_stray_down() { # journal
+  rc_strays old
+  mkdir -p "$T/active" "$T/stays-down"
+  touch "$T/active/claude-rc@app.service" "$T/active/claude-rc@old.service" "$T/stays-down/claude-rc@old.service"
+  unit_args claude-rc@old.service "claude remote-control --spawn same-dir --capacity 4 --name old"
+  rc_unchanged "$NO_SLEEP" STUB_ACTIVE=no STUB_RC_UNITS="claude-rc@old.service:active" STUB_JOURNAL="$1"
+}
+rc_stray_retry="   old isn't in RC_REPOS, so running this again skips it while it is down. Its server retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status claude-rc@old.service"
+out=$(rc_stray_down "Error: Workspace not trusted") && st=0 || st=$?
+if [ "$st" -eq 0 ]; then
   bad "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down: exited 0" "$out"
 elif [[ $out != *"!! old: not active"* || $out != *"The trust step was missed for old"* || $out != *"    app: active"* ]]; then
   bad "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause" "$out"
+elif [ "$st" -ne 1 ] || [[ $out != *"   answer y to each question, wait until it says it is running, then press Ctrl+C."$'\n'"$rc_stray_retry" ||
+  $out == *"run this again"* ]]; then
+  bad "05-remote-control.sh names no rerun for a restarted server not in RC_REPOS whose trust step was missed, and ends with its retry line" "exit $st"$'\n'"$out"
 else
-  ok "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause, and exits 1"
+  ok "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause, no rerun and its retry line, and exits 1"
 fi
-
-# A later run skips a down server not in RC_REPOS, so each cause's report
-# names no rerun and ends by saying it retries by itself.
-rc_stray_retry="   old isn't in RC_REPOS, so running this again skips it while it is down. Its server retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status claude-rc@old.service"
-for cause in trust policy other; do
+for cause in policy other; do
   case $cause in
-    trust)
-      journal="Error: Workspace not trusted"
-      want="   answer y to each question, wait until it says it is running, then press Ctrl+C."
-      ;;
     policy)
       journal="Error: Remote Control is disabled by your organization's policy."
       want="   the Remote Control toggle at https://claude.ai/admin-settings/claude-code."
@@ -638,11 +641,7 @@ for cause in trust policy other; do
       want="   First try the trust step for old (README, step 6). Then: claude doctor"
       ;;
   esac
-  rc_strays old
-  mkdir -p "$T/active" "$T/stays-down"
-  touch "$T/active/claude-rc@app.service" "$T/active/claude-rc@old.service" "$T/stays-down/claude-rc@old.service"
-  unit_args claude-rc@old.service "claude remote-control --spawn same-dir --capacity 4 --name old"
-  out=$(rc_unchanged "$NO_SLEEP" STUB_ACTIVE=no STUB_RC_UNITS="claude-rc@old.service:active" STUB_JOURNAL="$journal") && st=0 || st=$?
+  out=$(rc_stray_down "$journal") && st=0 || st=$?
   name="05-remote-control.sh names no rerun for a restarted server not in RC_REPOS that stayed down ($cause), and ends with its retry line"
   if [ "$st" -ne 1 ] || [[ $out != *"!! old: not active"* || $out != *"$want"$'\n'*"$rc_stray_retry" || $out == *"run this again"* ]]; then
     bad "$name" "exit $st"$'\n'"$out"
@@ -1155,9 +1154,28 @@ else
   ok "$name"
 fi
 
-ob_strays side
-mkdir -p "$T/stays-down"
-touch "$T/stays-down/obsidian-sync@side.service"
+# A restarted sync not in VAULTS that stays down. A later run skips it while
+# it is down, so its report names no rerun, except in the sign-in steps, and
+# ends by saying it retries by itself, except when its remote vault is gone.
+ob_stray_stays_down() {
+  ob_strays side
+  mkdir -p "$T/stays-down"
+  touch "$T/stays-down/obsidian-sync@side.service"
+}
+ob_stray_retry="   side isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status obsidian-sync@side.service"
+ob_stray_down() { # name, journal, expected text
+  local out st
+  out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="$2") && st=0 || st=$?
+  if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'* || $out != *"$3"$'\n'"$ob_stray_retry" ]]; then
+    bad "$1" "exit $st"$'\n'"$out"
+  elif [[ $3 != *"run this again"* && $out == *"run this again"* ]]; then
+    bad "$1: names a rerun" "$out"
+  else
+    ok "$1"
+  fi
+}
+
+ob_stray_stays_down
 if out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="Failed to authenticate: Vault not found"); then
   bad "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down: exited 0" "$out"
 elif [[ $out != *"!! side: not active"* || $out != *"   The remote vault linked at $T/home/Workspace/side was deleted or renamed in Obsidian Sync."* ||
@@ -1169,41 +1187,22 @@ else
   ok "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down, naming its folder for the vault and no retry line, and exits 1"
 fi
 
-# A later run skips a down sync not in VAULTS, so its report names no rerun,
-# except in the sign-in steps, and ends by saying it retries by itself.
-ob_stray_retry="   side isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status obsidian-sync@side.service"
-ob_stray_stays_down() {
-  ob_strays side
-  mkdir -p "$T/stays-down"
-  touch "$T/stays-down/obsidian-sync@side.service"
-}
-ob_stray_down() { # name, journal, expected text, then "no rerun" if the output names none
-  local out st
-  out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="$2") && st=0 || st=$?
-  if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'* || $out != *"$3"$'\n'"$ob_stray_retry" ]]; then
-    bad "$1" "exit $st"$'\n'"$out"
-  elif [ "${4:-}" = "no rerun" ] && [[ $out == *"run this again"* ]]; then
-    bad "$1: names a rerun" "$out"
-  else
-    ok "$1"
-  fi
-}
 ob_stray_stays_down
 ob_stray_down "obsidian-sync.sh names no rerun for an expired subscription on a restarted sync not in VAULTS, and ends with its retry line" \
   "Failed to authenticate: Your subscription to Obsidian Sync has expired" \
-  "   Owner's step: the Obsidian Sync subscription has expired. Renew it in Obsidian's account settings." "no rerun"
+  "   Owner's step: the Obsidian Sync subscription has expired. Renew it in Obsidian's account settings."
 ob_stray_stays_down
 printf '%s' "$T/home/Workspace/side" >"$T/ob/links/id-side"
 ob_stray_down "obsidian-sync.sh names the relink, with the linked vault's ID, for a missing encryption key on a restarted sync not in VAULTS" \
   "Encryption key not found. Run setup again." \
   "   The vault's stored encryption key is missing. The owner relinks it in their own box-user session and types the encryption password when asked (the box skill's \"A new Obsidian vault\", step 2):
      ob sync-unlink --path $T/home/Workspace/side
-     ob sync-setup --vault \"id-side\" --path $T/home/Workspace/side --device-name \"Cloud box\"" "no rerun"
+     ob sync-setup --vault \"id-side\" --path $T/home/Workspace/side --device-name \"Cloud box\""
 ob_stray_stays_down
 ob_stray_down "obsidian-sync.sh names the relink, and where to find the vault's ID, for a missing encryption key on a restarted sync not in VAULTS with no link" \
   "Encryption key not found. Run setup again." \
   "     ob sync-setup --vault \"<ID>\" --path $T/home/Workspace/side --device-name \"Cloud box\"
-   ob sync-list-remote lists the vault IDs." "no rerun"
+   ob sync-list-remote lists the vault IDs."
 ob_stray_stays_down
 ob_stray_down "obsidian-sync.sh keeps the sign-in steps' rerun for a restarted sync not in VAULTS, and ends with its retry line" \
   "Failed to authenticate: Invalid token" \
