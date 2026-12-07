@@ -63,12 +63,10 @@ case $1 in
     [ -z "${STUB_OB_REFUSED:-}" ] || { echo "Failed to list vaults: Error: HTTP Error 401" >&2; exit 1; }
     cat "$STUB_DIR/ob-remote.json" ;;
   sync-list-local)
-    sep=; printf "{\"vaults\":["
     for f in "$st"/links/*; do
       [ -f "$f" ] || continue
-      printf "%s{\"id\":\"%s\",\"path\":\"%s\",\"host\":\"sync-1.obsidian.md\"}" "$sep" "${f##*/}" "$(cat "$f")"; sep=,
-    done
-    printf "]}\n" ;;
+      jq -n --arg id "${f##*/}" --arg path "$(cat "$f")" "{id: \$id, path: \$path, host: \"sync-1.obsidian.md\"}"
+    done | jq -cs "{vaults: .}" ;;
   sync-setup)
     shift; id=; path=
     while [ $# -gt 0 ]; do case $1 in --vault) id=$2; shift 2 ;; --path) path=$2; shift 2 ;; *) shift ;; esac; done
@@ -608,17 +606,64 @@ else
   ok "$name"
 fi
 
-rc_strays old
-mkdir -p "$T/active" "$T/stays-down"
-touch "$T/active/claude-rc@app.service" "$T/active/claude-rc@old.service" "$T/stays-down/claude-rc@old.service"
-unit_args claude-rc@old.service "claude remote-control --spawn same-dir --capacity 4 --name old"
-if out=$(rc_unchanged "$NO_SLEEP" STUB_ACTIVE=no STUB_RC_UNITS="claude-rc@old.service:active" STUB_JOURNAL="Error: Workspace not trusted"); then
+# A restarted server not in RC_REPOS that stays down, with the journal given.
+# A later run skips it while it is down, so its report names no rerun and ends
+# by saying it retries by itself.
+rc_stray_down() { # journal
+  rc_strays old
+  mkdir -p "$T/active" "$T/stays-down"
+  touch "$T/active/claude-rc@app.service" "$T/active/claude-rc@old.service" "$T/stays-down/claude-rc@old.service"
+  unit_args claude-rc@old.service "claude remote-control --spawn same-dir --capacity 4 --name old"
+  rc_unchanged "$NO_SLEEP" STUB_ACTIVE=no STUB_RC_UNITS="claude-rc@old.service:active" STUB_JOURNAL="$1"
+}
+rc_stray_retry="   old isn't in RC_REPOS, so running this again skips it while it is down. Its server retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status claude-rc@old.service"
+out=$(rc_stray_down "Error: Workspace not trusted") && st=0 || st=$?
+if [ "$st" -eq 0 ]; then
   bad "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down: exited 0" "$out"
 elif [[ $out != *"!! old: not active"* || $out != *"The trust step was missed for old"* || $out != *"    app: active"* ]]; then
   bad "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause" "$out"
+elif [ "$st" -ne 1 ] || [[ $out != *"   answer y to each question, wait until it says it is running, then press Ctrl+C."$'\n'"$rc_stray_retry" ||
+  $out == *"run this again"* ]]; then
+  bad "05-remote-control.sh names no rerun for a restarted server not in RC_REPOS whose trust step was missed, and ends with its retry line" "exit $st"$'\n'"$out"
 else
-  ok "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause, and exits 1"
+  ok "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause, no rerun and its retry line, and exits 1"
 fi
+# Each cause's report, for a server in RC_REPOS and, but for the trust step
+# above, one not in RC_REPOS.
+for cause in trust policy other; do
+  stray_want=
+  case $cause in
+    trust)
+      journal="Error: Workspace not trusted"
+      want="   answer y to each question, wait until it says it is running, press Ctrl+C, then run this again."
+      ;;
+    policy)
+      journal="Error: Remote Control is disabled by your organization's policy."
+      want="   the Remote Control toggle at https://claude.ai/admin-settings/claude-code, then run this again."
+      stray_want="   the Remote Control toggle at https://claude.ai/admin-settings/claude-code."
+      ;;
+    other)
+      journal="Error: connection reset"
+      want="   First try the trust step for app (README, step 6), then run this again. Then: claude doctor"
+      stray_want="   First try the trust step for old (README, step 6). Then: claude doctor"
+      ;;
+  esac
+  out=$(rc_unchanged "$NO_SLEEP" STUB_DOWN=1 STUB_JOURNAL="$journal") && st=0 || st=$?
+  name="05-remote-control.sh keeps the rerun for a server in RC_REPOS that stayed down ($cause), with no retry line"
+  if [ "$st" -ne 1 ] || [[ $out != *"!! app: not active"* || $out != *"$want"* || $out == *"isn't in RC_REPOS"* ]]; then
+    bad "$name" "exit $st"$'\n'"$out"
+  else
+    ok "$name"
+  fi
+  [ -n "$stray_want" ] || continue
+  out=$(rc_stray_down "$journal") && st=0 || st=$?
+  name="05-remote-control.sh names no rerun for a restarted server not in RC_REPOS that stayed down ($cause), and ends with its retry line"
+  if [ "$st" -ne 1 ] || [[ $out != *"!! old: not active"* || $out != *"$stray_want"$'\n'*"$rc_stray_retry" || $out == *"run this again"* ]]; then
+    bad "$name" "exit $st"$'\n'"$out"
+  else
+    ok "$name"
+  fi
+done
 
 # ---- 03-repos.sh --clone-only ------------------------------------------------
 
@@ -980,7 +1025,7 @@ ob_down() { # name, journal, expected text
   local out
   if out=$(obsync STUB_DOWN=1 STUB_JOURNAL="$2"); then
     bad "$1: exited 0" "$out"
-  elif [[ $out != *"!! notes: not active"* || $out != *"$3"* ]]; then
+  elif [[ $out != *"!! notes: not active"* || $out != *"$3"* || $out == *"isn't in VAULTS"* ]]; then
     bad "$1" "$out"
   else
     ok "$1"
@@ -1000,6 +1045,13 @@ if grep -q '^journalctl --user -u obsidian-sync@notes.service -I ' "$LOG"; then
 else
   bad "obsidian-sync.sh reads only a down unit's latest start from the journal" "$(cat "$LOG")"
 fi
+ob_down "obsidian-sync.sh keeps the rerun for an expired subscription on a vault in VAULTS" \
+  "Failed to authenticate: Your subscription to Obsidian Sync has expired" \
+  "   Owner's step: the Obsidian Sync subscription has expired. Renew it in Obsidian's account settings, then run this again."
+ob_down "obsidian-sync.sh names the unlink and a rerun for a missing encryption key on a vault in VAULTS" \
+  "Encryption key not found. Run setup again." \
+  "   The vault's stored encryption key is missing. Unlink it, then run this again and the owner types the encryption password:
+     ob sync-unlink --path $T/home/Workspace/notes"
 
 # A sync that started under an earlier pin restarts, even with the pinned
 # client already installed.
@@ -1124,17 +1176,74 @@ else
   ok "$name"
 fi
 
-ob_strays side
-mkdir -p "$T/stays-down"
-touch "$T/stays-down/obsidian-sync@side.service"
+# A restarted sync not in VAULTS that stays down. A later run skips it while
+# it is down, so its report names no rerun, except in the sign-in steps, and
+# ends by saying it retries by itself, except when its remote vault is gone.
+ob_stray_stays_down() {
+  ob_strays side
+  mkdir -p "$T/stays-down"
+  touch "$T/stays-down/obsidian-sync@side.service"
+}
+ob_stray_retry="   side isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status obsidian-sync@side.service"
+ob_stray_down() { # name, journal, expected text
+  local out st
+  out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="$2") && st=0 || st=$?
+  if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'* || $out != *"$3"$'\n'"$ob_stray_retry" ]]; then
+    bad "$1" "exit $st"$'\n'"$out"
+  elif [[ $3 != *"run this again"* && $out == *"run this again"* ]]; then
+    bad "$1: names a rerun" "$out"
+  else
+    ok "$1"
+  fi
+}
+
+ob_stray_stays_down
 if out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="Failed to authenticate: Vault not found"); then
   bad "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down: exited 0" "$out"
 elif [[ $out != *"!! side: not active"* || $out != *"   The remote vault linked at $T/home/Workspace/side was deleted or renamed in Obsidian Sync."* ||
   $out == *"Fix its entry in VAULTS"* || $out != *"    notes ($T/home/Workspace/notes): Personal Notes, active"* ]]; then
   bad "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down, naming its folder for the vault" "$out"
+elif [[ $out == *"so running this again skips it"* ]]; then
+  bad "obsidian-sync.sh gives a restarted sync not in VAULTS whose remote vault is gone no retry line" "$out"
 else
-  ok "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down, naming its folder for the vault, and exits 1"
+  ok "obsidian-sync.sh reports a restarted sync not in VAULTS that stayed down, naming its folder for the vault and no retry line, and exits 1"
 fi
+
+ob_stray_stays_down
+ob_stray_down "obsidian-sync.sh names no rerun for an expired subscription on a restarted sync not in VAULTS, and ends with its retry line" \
+  "Failed to authenticate: Your subscription to Obsidian Sync has expired" \
+  "   Owner's step: the Obsidian Sync subscription has expired. Renew it in Obsidian's account settings."
+ob_stray_stays_down
+printf '%s' "$T/home/Workspace/side" >"$T/ob/links/id-side"
+ob_stray_down "obsidian-sync.sh names the relink, with the linked vault's ID, for a missing encryption key on a restarted sync not in VAULTS" \
+  "Encryption key not found. Run setup again." \
+  "   The vault's stored encryption key is missing. The owner relinks it in their own box-user session and types the encryption password when asked (the box skill's \"A new Obsidian vault\", step 2):
+     ob sync-unlink --path $T/home/Workspace/side
+     ob sync-setup --vault \"id-side\" --path $T/home/Workspace/side --device-name \"Cloud box\""
+ob_stray_stays_down
+ob_stray_down "obsidian-sync.sh names the relink, and where to find the vault's ID, for a missing encryption key on a restarted sync not in VAULTS with no link" \
+  "Encryption key not found. Run setup again." \
+  "     ob sync-setup --vault \"<ID>\" --path $T/home/Workspace/side --device-name \"Cloud box\"
+   ob sync-list-remote lists the vault IDs."
+ob_stray_stays_down
+printf '%s' "$T/home/Workspace/side" >"$T/ob/links/id-\$(touch pwned)"
+ob_stray_down "obsidian-sync.sh prints no linked vault ID that isn't safe to paste for a missing encryption key on a restarted sync not in VAULTS" \
+  "Encryption key not found. Run setup again." \
+  "     ob sync-setup --vault \"<ID>\" --path $T/home/Workspace/side --device-name \"Cloud box\"
+   ob sync-list-remote lists the vault IDs."
+ob_stray_stays_down
+printf '%s' "$T/home/Workspace/side" >"$T/ob/links/id-side"$'\n'"backup"
+ob_stray_down "obsidian-sync.sh prints no part of a linked vault ID that holds a newline for a missing encryption key on a restarted sync not in VAULTS" \
+  "Encryption key not found. Run setup again." \
+  "     ob sync-setup --vault \"<ID>\" --path $T/home/Workspace/side --device-name \"Cloud box\"
+   ob sync-list-remote lists the vault IDs."
+ob_stray_stays_down
+ob_stray_down "obsidian-sync.sh keeps the sign-in steps' rerun for a restarted sync not in VAULTS, and ends with its retry line" \
+  "Failed to authenticate: Invalid token" \
+  "   Obsidian is signed out, or refused the stored sign-in. After a refusal, the owner runs ob logout first, then ob login. If Obsidian couldn't be reached, run this again once the box is online.
+   Owner's step: run ob login in a box-user session on their own laptop (ssh agent@<box name>),
+   with the screen share paused, and type the Obsidian email, password and any 2FA code it asks for.
+   Then run this again."
 
 # ---- optional/terminal.sh with vaults ----------------------------------------
 
