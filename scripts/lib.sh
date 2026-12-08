@@ -87,7 +87,7 @@ trim() {
 # Sets REPO_DIRS and REPO_SLUGS from REPOS, VAULT_DIRS and VAULT_REMOTES from
 # VAULTS, and RC_DIRS and RC_AGENTS from RC_REPOS, as parallel arrays.
 # WORKSPACE_DIRS is every folder in ~/Workspace they name: the repos, then the
-# vaults that aren't also repos.
+# vaults. A folder is one or the other, never both.
 read_inputs() {
   load_box_env
   local where="set it in $BOX_ENV_FILE (box.env.example shows the format)"
@@ -127,6 +127,9 @@ read_inputs() {
     dir=$(trim "${entry%%=*}")
     remote=$(trim "${entry#*=}")
     check_local_dir VAULTS "$entry" "$dir" ${VAULT_DIRS[@]+"${VAULT_DIRS[@]}"}
+    if in_list "$dir" ${REPO_DIRS[@]+"${REPO_DIRS[@]}"}; then
+      die "VAULTS entry '$entry': '$dir' is also in REPOS. A folder on the box syncs one way: keep it in REPOS to clone it from GitHub, or in VAULTS to sync it with Obsidian Sync, and take it out of the other (README, \"Obsidian vaults\")"
+    fi
     [ -n "$remote" ] || die "VAULTS entry '$entry': the remote vault is empty"
     if in_list "$remote" ${VAULT_REMOTES[@]+"${VAULT_REMOTES[@]}"}; then
       die "VAULTS entry '$entry': the remote vault '$remote' is named twice"
@@ -135,10 +138,7 @@ read_inputs() {
     VAULT_REMOTES+=("$remote")
   done
   [ ${#REPO_DIRS[@]} -gt 0 ] || [ ${#VAULT_DIRS[@]} -gt 0 ] || die "REPOS and VAULTS are both empty: $where"
-  WORKSPACE_DIRS=(${REPO_DIRS[@]+"${REPO_DIRS[@]}"})
-  for dir in ${VAULT_DIRS[@]+"${VAULT_DIRS[@]}"}; do
-    in_list "$dir" "${WORKSPACE_DIRS[@]}" || WORKSPACE_DIRS+=("$dir")
-  done
+  WORKSPACE_DIRS=(${REPO_DIRS[@]+"${REPO_DIRS[@]}"} ${VAULT_DIRS[@]+"${VAULT_DIRS[@]}"})
 
   RC_SPAWN=${RC_SPAWN:-same-dir}
   case $RC_SPAWN in

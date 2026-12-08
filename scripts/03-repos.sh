@@ -156,6 +156,9 @@ for i in "${!REPO_DIRS[@]}"; do
       failed+=("$dir: git pull --ff-only failed (git's message is above). The clone is left as it is")
       continue
     fi
+  elif [ -e "$path" ] && [ -n "$(ls -A "$path")" ]; then
+    failed+=("$dir: ~/Workspace/$dir already holds files and isn't a git clone, so $slug can't be cloned into it. If it is a vault this box syncs, stop and unlink its sync first (README, \"Obsidian vaults\"). Then move the folder aside and run this again")
+    continue
   else
     echo "==> cloning $slug into $dir"
     if ! gh repo clone "$slug" "$path"; then

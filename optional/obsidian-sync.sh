@@ -12,10 +12,6 @@
 # checks the owner's Obsidian sign-in, stopping for `ob login` without one. It
 # never passes a password, email or 2FA code to `ob`, and never reads `ob`'s
 # stored sign-in or a vault's stored key.
-#
-# A vault dir also in REPOS is one folder synced both ways: 03-repos.sh clones
-# it first, and Obsidian Sync leaves .git alone (it skips names starting with a
-# dot).
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/../scripts/lib.sh"
@@ -103,14 +99,6 @@ for dir in "${VAULT_DIRS[@]}"; do
   missing=1
 done
 [ -z "$missing" ] || die "Do this for every vault named above, then run this again."
-
-# Sync would fill the folder first, and a clone into a folder that isn't empty
-# fails.
-for dir in "${VAULT_DIRS[@]}"; do
-  if in_list "$dir" ${REPO_DIRS[@]+"${REPO_DIRS[@]}"} && [ ! -d "$WORKSPACE/$dir/.git" ]; then
-    die "$dir is in REPOS and VAULTS, and $WORKSPACE/$dir isn't cloned yet. Run 03-repos.sh first, then this again."
-  fi
-done
 
 login_step="Owner's step: run ob login in a box-user session on their own laptop (ssh $BOX_USER@<box name>),
    with the screen share paused, and type the Obsidian email, password and any 2FA code it asks for.

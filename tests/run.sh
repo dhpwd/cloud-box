@@ -378,11 +378,14 @@ if [ "$out" = "$want" ]; then
 else
   bad "VAULTS alone passes, its entries trimmed, and each vault gets a Remote Control server" "$out"
 fi
-out=$(inputs REPOS="app=org/app notes=org/notes" VAULTS="notes=Personal Notes; journal=Journal")
-if [ "$(sed -n 's/^rc=//p' <<<"$out")" = "app notes journal" ]; then
-  ok "a vault dir that is also in REPOS passes, and the default RC_REPOS lists it once"
+expect_refusal "a vault dir that is also in REPOS is refused, naming the choice" \
+  "VAULTS entry 'notes=Personal Notes': 'notes' is also in REPOS. A folder on the box syncs one way: keep it in REPOS to clone it from GitHub, or in VAULTS to sync it with Obsidian Sync, and take it out of the other (README, \"Obsidian vaults\")" \
+  REPOS="app=org/app notes=org/notes" VAULTS="journal=Journal; notes=Personal Notes" bash "$REPO/scripts/03-repos.sh"
+out=$(inputs REPOS="app=org/app api=org/api" VAULTS="notes=Personal Notes; journal=Journal")
+if [ "$(sed -n 's/^rc=//p' <<<"$out")" = "app api notes journal" ]; then
+  ok "repos and vaults in separate dirs pass, and the default RC_REPOS lists the repos, then the vaults"
 else
-  bad "a vault dir that is also in REPOS passes, and the default RC_REPOS lists it once" "$out"
+  bad "repos and vaults in separate dirs pass, and the default RC_REPOS lists the repos, then the vaults" "$out"
 fi
 out=$(inputs REPOS="app=org/app" VAULTS="notes=Notes" RC_REPOS="notes:writer")
 if [ "$(sed -n 's/^rc=//p' <<<"$out")" = notes ] && [ "$(sed -n 's/^agents=//p' <<<"$out")" = writer ]; then
@@ -390,11 +393,11 @@ if [ "$(sed -n 's/^rc=//p' <<<"$out")" = notes ] && [ "$(sed -n 's/^agents=//p' 
 else
   bad "an RC_REPOS entry naming a vault-only dir passes" "$out"
 fi
-out=$(inputs REPOS="notes=org/notes" VAULTS="notes=Notes" RC_SPAWN=worktree)
-if [ "$(sed -n 's/^rc=//p' <<<"$out")" = notes ]; then
-  ok "RC_SPAWN=worktree passes for a vault that is also a repo"
+out=$(inputs REPOS="app=org/app" VAULTS="notes=Notes" RC_REPOS=app RC_SPAWN=worktree)
+if [ "$(sed -n 's/^rc=//p' <<<"$out")" = app ]; then
+  ok "RC_SPAWN=worktree passes for a repo, with a vault that has no server"
 else
-  bad "RC_SPAWN=worktree passes for a vault that is also a repo" "$out"
+  bad "RC_SPAWN=worktree passes for a repo, with a vault that has no server" "$out"
 fi
 
 fresh_home
@@ -688,6 +691,22 @@ else
   ok "03-repos.sh names a failed pull and installs nothing on top of it"
 fi
 
+# A folder that isn't a clone: app holds a note, as a vault's folder would, and
+# api is empty.
+fresh_home
+mkdir -p "$T/home/Workspace/app" "$T/home/Workspace/api"
+touch "$T/home/Workspace/app/note.md"
+if out=$(run bash "$REPO/scripts/03-repos.sh" 2>&1); then
+  bad "03-repos.sh stops on a folder that holds files and isn't a clone: exited 0" "$out"
+elif [[ $out != *"!!   app: ~/Workspace/app already holds files and isn't a git clone, so example-org/app can't be cloned into it. If it is a vault this box syncs, stop and unlink its sync first (README, \"Obsidian vaults\"). Then move the folder aside and run this again"* ]] ||
+  grep -q '^gh repo clone example-org/app ' "$LOG"; then
+  bad "03-repos.sh names a folder that holds files and isn't a clone, and clones nothing into it" "$out"$'\n'"$(cat "$LOG")"
+elif ! grep -qx "gh repo clone example-org/api-server $T/home/Workspace/api" "$LOG" || [ ! -d "$T/home/Workspace/api/.git" ]; then
+  bad "03-repos.sh clones into an empty folder" "$out"$'\n'"$(cat "$LOG")"
+else
+  ok "03-repos.sh names a folder that holds files and isn't a clone, clones nothing into it, and clones into an empty one"
+fi
+
 fresh_home
 if ! out=$(run REPOS= VAULTS="notes=Notes" STUB_GH_AUTH=out bash "$REPO/scripts/03-repos.sh" 2>&1); then
   bad "03-repos.sh with only vaults exits 0" "$out"
@@ -728,28 +747,6 @@ if [[ $out != *"Workspace/app is missing – run 03-repos.sh first"* ]] ||
 else
   ok "05-remote-control.sh names the step that makes a missing repo or vault folder"
 fi
-# A clone into a linked vault's missing folder would start its sync on part of
-# the notes.
-fresh_home
-mkdir -p "$T/home/Workspace/app"
-out=$(run REPOS="app=org/app notes=org/notes" VAULTS="notes=Notes" bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
-if [[ $out != *"Workspace/notes $rc_vault_step"* || $out == *"03-repos.sh"* ]]; then
-  bad "05-remote-control.sh sends a missing folder in both REPOS and VAULTS to the vault step, not 03-repos.sh" "$out"
-else
-  ok "05-remote-control.sh sends a missing folder in both REPOS and VAULTS to the vault step, not 03-repos.sh"
-fi
-# 03-repos.sh clones every missing repo, so that folder comes ahead of a
-# missing repo named first, whether or not it has a server of its own.
-for rc in "" app; do
-  fresh_home
-  out=$(run REPOS="app=org/app notes=org/notes" VAULTS="notes=Notes" RC_REPOS="$rc" bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
-  name="05-remote-control.sh names a missing folder in both REPOS and VAULTS ahead of a missing repo, with RC_REPOS=${rc:-(unset)}"
-  if [[ $out != *"Workspace/notes $rc_vault_step"* || $out == *"03-repos.sh"* ]]; then
-    bad "$name" "$out"
-  else
-    ok "$name"
-  fi
-done
 # Its server already running as wanted, so the script doesn't wait for a start.
 fresh_home
 mkdir -p "$T/home/Workspace/notes"
@@ -861,9 +858,6 @@ ob_link id-notes "$T/home/Workspace/again"
 expect_ob_stop "obsidian-sync.sh names two entries for one vault before any link the second one holds" \
   "VAULTS entries notes and again both name the remote vault Personal Notes (id-notes)" \
   "It is linked to $T/home/Workspace/again now" -- VAULTS="notes=Personal Notes; again=id-notes"
-ob_fixture
-expect_ob_stop "obsidian-sync.sh refuses a vault that is also a repo before 03-repos.sh has cloned it" \
-  "notes is in REPOS and VAULTS, and $T/home/Workspace/notes isn't cloned yet. Run 03-repos.sh first" -- REPOS="notes=org/notes"
 
 # A linked vault whose folder is missing: the lines the stop prints for <dir>,
 # then the stop itself.
@@ -906,11 +900,6 @@ rm "$T/home/.config/obsidian-headless/auth_token"
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
 expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder before it checks the sign-in" \
   "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" --
-# Linked here. The clone-first check above is the same folder unlinked.
-ob_fixture
-printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
-expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder that is also a repo, rather than sending the owner to clone into it" \
-  "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" -- REPOS="notes=org/notes"
 ob_fixture
 ob_link id-team "$T/home/Workspace/notes"
 expect_ob_stop "obsidian-sync.sh stops on a dir linked to another vault, naming the unlink and the merge it would make" \
@@ -957,8 +946,7 @@ fi
 
 ob_fixture
 rm "$T/ob/version"
-mkdir -p "$T/home/Workspace/notes/.git"
-first=$(obsync REPOS="notes=org/notes") && rc=0 || rc=$?
+first=$(obsync REPOS="app=org/app") && rc=0 || rc=$?
 setups=$(grep '^ob sync-setup' "$LOG" || true)
 if [ "$rc" -ne 0 ]; then
   bad "obsidian-sync.sh first run: exited non-zero" "$first"
@@ -985,7 +973,7 @@ else
 fi
 
 : >"$LOG"
-again=$(obsync REPOS="notes=org/notes") && rc=0 || rc=$?
+again=$(obsync REPOS="app=org/app") && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] || grep -qE '^ob sync-setup|^npm install|^systemctl --user (re)?start' "$LOG" ||
   [ "$(grep -c ': running, unchanged' <<<"$again")" != 2 ]; then
   bad "obsidian-sync.sh run again with nothing changed links, installs and restarts nothing" "$again"$'\n'"$(cat "$LOG")"
@@ -995,7 +983,7 @@ fi
 
 : >"$LOG"
 echo 0.0.0-older >"$T/ob/version"
-bumped=$(obsync REPOS="notes=org/notes") && rc=0 || rc=$?
+bumped=$(obsync REPOS="app=org/app") && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] || ! grep -qx "npm install -g obsidian-headless@$OB_PIN" "$LOG" || grep -q '^ob sync-setup' "$LOG" ||
   ! restarted_each_vault; then
   bad "obsidian-sync.sh with the pin changed reinstalls and restarts every unit" "$bumped"$'\n'"$(cat "$LOG")"
@@ -1007,9 +995,9 @@ fi
 # restart. The next run still owes every unit a restart.
 : >"$LOG"
 echo 0.0.0-older >"$T/ob/version"
-obsync REPOS="notes=org/notes" STUB_OB_REFUSED=1 >/dev/null || true
+obsync REPOS="app=org/app" STUB_OB_REFUSED=1 >/dev/null || true
 : >"$LOG"
-resumed=$(obsync REPOS="notes=org/notes") && rc=0 || rc=$?
+resumed=$(obsync REPOS="app=org/app") && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] || grep -q '^npm install' "$LOG" || ! restarted_each_vault; then
   bad "obsidian-sync.sh restarts every unit on the run after one that installed the client and stopped" "$resumed"$'\n'"$(cat "$LOG")"
 else
@@ -1018,7 +1006,7 @@ fi
 
 : >"$LOG"
 # Started in the same second as the sign-in, which may be before it.
-signed=$(obsync REPOS="notes=org/notes" STUB_STARTED_AT="$OB_SIGNED_IN_AT") && rc=0 || rc=$?
+signed=$(obsync REPOS="app=org/app" STUB_STARTED_AT="$OB_SIGNED_IN_AT") && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] || ! restarted_each_vault || [[ $signed != *"the owner signed in to Obsidian since it started"* ]]; then
   bad "obsidian-sync.sh restarts each running sync that started before the latest Obsidian sign-in" "$signed"$'\n'"$(cat "$LOG")"
 else
@@ -1027,7 +1015,7 @@ fi
 
 # Every unit reports active, so the new link is the only reason to restart one.
 : >"$LOG"
-added=$(obsync REPOS="notes=org/notes" VAULTS="notes=Personal Notes; journal=id-journal; team=Team" STUB_ACTIVE=yes) && rc=0 || rc=$?
+added=$(obsync REPOS="app=org/app" VAULTS="notes=Personal Notes; journal=id-journal; team=Team" STUB_ACTIVE=yes) && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] || [ "$(grep '^ob sync-setup' "$LOG")" != "ob sync-setup --vault id-team --path $T/home/Workspace/team --device-name Cloud box" ] ||
   [ "$(grep '^systemctl --user restart' "$LOG")" != "systemctl --user restart obsidian-sync@team.service" ]; then
   bad "obsidian-sync.sh links a vault added later, a shared one, and restarts only its unit" "$added"$'\n'"$(cat "$LOG")"
@@ -1039,7 +1027,7 @@ fi
 # the running process.
 : >"$LOG"
 rm "$T/ob/links/id-notes"
-relinked=$(obsync REPOS="notes=org/notes" STUB_ACTIVE=yes) && rc=0 || rc=$?
+relinked=$(obsync REPOS="app=org/app" STUB_ACTIVE=yes) && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] || [ "$(grep '^ob sync-setup' "$LOG")" != "ob sync-setup --vault id-notes --path $T/home/Workspace/notes --device-name Cloud box" ] ||
   [ "$(grep '^systemctl --user restart' "$LOG")" != "systemctl --user restart obsidian-sync@notes.service" ]; then
   bad "obsidian-sync.sh restarts a running sync whose folder it links again" "$relinked"$'\n'"$(cat "$LOG")"
@@ -1050,7 +1038,7 @@ fi
 : >"$LOG"
 mkdir -p "$(dirname "$OB_UNIT")"
 echo "# edited by hand" >>"$OB_UNIT"
-fixed=$(obsync REPOS="notes=org/notes" STUB_RC_UNITS="obsidian-sync@team.service:active") && rc=0 || rc=$?
+fixed=$(obsync REPOS="app=org/app" STUB_RC_UNITS="obsidian-sync@team.service:active") && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] || grep -q 'edited by hand' "$OB_UNIT" || grep -q '^ob sync-setup' "$LOG" ||
   ! restarted_each_vault; then
   bad "obsidian-sync.sh puts back a changed unit file and restarts every unit" "$fixed"$'\n'"$(cat "$LOG")"
@@ -1071,7 +1059,7 @@ fi
 for older in RestartPreventExitStatus 'WorkingDirectory RestartPreventExitStatus'; do
   : >"$LOG"
   for line in $older; do sed -i "/^$line=/d" "$OB_UNIT"; done
-  upgraded=$(obsync REPOS="notes=org/notes") && rc=0 || rc=$?
+  upgraded=$(obsync REPOS="app=org/app") && rc=0 || rc=$?
   name="obsidian-sync.sh rewrites an older box's unit without ${older// / or } and restarts every sync"
   if [ "$rc" -ne 0 ] || ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qxF 'RestartPreventExitStatus=200' "$OB_UNIT" ||
     ! grep -qx 'systemctl --user daemon-reload' "$LOG" || grep -q '^ob sync-setup' "$LOG" || ! restarted_each_vault; then
@@ -1312,7 +1300,7 @@ ob_stray_down "obsidian-sync.sh keeps the sign-in steps' rerun for a restarted s
 
 fresh_home
 mkdir -p "$T/home/Workspace/app" "$T/home/Workspace/notes"
-out=$(run REPOS="app=org/app" VAULTS="notes=Notes; app=App Notes" bash "$REPO/optional/terminal.sh" 2>&1) || true
+out=$(run REPOS="app=org/app" VAULTS="notes=Notes" bash "$REPO/optional/terminal.sh" 2>&1) || true
 if [ "$(grep '^tmux new-session' "$LOG")" = "tmux new-session -d -s agents -c $T/home/Workspace"$'\n'"tmux new-session -d -s app -c $T/home/Workspace/app"$'\n'"tmux new-session -d -s notes -c $T/home/Workspace/notes" ]; then
   ok "optional/terminal.sh opens one tmux session per repo and vault"
 else
