@@ -6,12 +6,14 @@
 # `ob sync-setup` asks there for an end-to-end encrypted vault's password, which
 # only the owner types. Safe to run again: it restarts only what changed.
 #
-# It installs the client, then stops on a vault whose folder is missing while
-# it is still linked, naming the recovery for each: a sync on an empty or
-# part-filled folder there deletes the missing notes on every device. Then it
-# checks the owner's Obsidian sign-in, stopping for `ob login` without one. It
-# never passes a password, email or 2FA code to `ob`, and never reads `ob`'s
-# stored sign-in or a vault's stored key.
+# A sync starts only in a folder holding .obsidian-sync-linked, which this
+# script writes when it links the folder and Obsidian Sync never carries. It
+# installs the client, then stops on a linked vault whose folder is missing or,
+# once the unit checks for the file, has no such file, naming the recovery for
+# each: a sync on an empty or part-filled folder there deletes the missing
+# notes on every device. Then it checks the owner's Obsidian sign-in, stopping
+# for `ob login` without one. It never passes a password, email or 2FA code to
+# `ob`, and never reads `ob`'s stored sign-in or a vault's stored key.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/../scripts/lib.sh"
@@ -38,6 +40,10 @@ UNITS="$HOME/.config/systemd/user"
 # a dot), so a run that stops before the restart leaves it to the next run.
 # The folder holds nothing else.
 STARTED="$HOME/.config/obsidian-sync/started"
+# Marks a folder as the one linked to its vault. The unit text below names it
+# too: change both together.
+LINKED_MARK=.obsidian-sync-linked
+UNIT_FILE="$UNITS/obsidian-sync@.service"
 
 # Names each unit for a folder not in VAULTS, and lists those folders in
 # STRAY_DIRS.
@@ -66,6 +72,17 @@ if [ ${#VAULT_DIRS[@]} -eq 0 ]; then
   exit 0
 fi
 
+# The installed unit records whether this box's linked folders were marked:
+# the run that installs its check for LINKED_MARK marks them first, and no
+# later run does. So only a unit that provably doesn't exist, or a readable one
+# with no check, lets this run mark them, and one it can't read stops it.
+guarded=
+case $(key_file_state "$UNIT_FILE") in
+  absent) ;;
+  present) if grep -q '^ExecCondition=' "$UNIT_FILE"; then guarded=1; fi ;;
+  *) die "Can't read $UNIT_FILE, so this can't tell whether it checks for $LINKED_MARK" ;;
+esac
+
 [ "$(loginctl show-user "$BOX_USER" --property=Linger --value 2>/dev/null)" = yes ] ||
   die "lingering is off for $BOX_USER, so the syncs would stop at logout. Run 01-base.sh as root, which turns it on."
 
@@ -80,25 +97,38 @@ if ! ob_is_pinned; then
   ob_is_pinned || die "ob --version doesn't print $OBSIDIAN_HEADLESS_VERSION after the install. Check npm's output above"
 fi
 
-# ob keeps a link and its sync state outside the folder, so a linked folder
-# that has gone missing still syncs as its vault once any folder is there
-# again, and the notes missing from it are deleted from the remote vault. This
-# reads local config only, so it needs no sign-in. Every such vault is named in
-# one run, because the next run starts every vault's sync.
+# ob keeps a link and its sync state outside the folder, so any folder at a
+# linked vault's path syncs as that vault, and the notes missing from it are
+# deleted from the remote vault. A folder recreated there lacks LINKED_MARK, so
+# the unit starts no sync in it and, once the unit checks for it, this stops on
+# it as on a missing one. This reads local config only, so it needs no sign-in.
+# Every such vault is named in one run, because the next run starts every
+# vault's sync.
 local_links=$(ob sync-list-local --json) || die "ob sync-list-local failed (its message is above)"
-missing=
+unsafe=
+# The dirs linked before this run whose folder is there and passes this check.
+linked_dirs=()
 for dir in "${VAULT_DIRS[@]}"; do
   folder="$WORKSPACE/$dir"
-  [ ! -d "$folder" ] || continue
   is_linked=$(jq --arg p "$folder" 'any(.vaults[]; .path == $p)' <<<"$local_links")
   [ "$is_linked" = true ] || continue
-  echo "!! $dir: $folder is missing, but it is still linked to an Obsidian Sync vault. A sync that starts on an empty or part-filled folder there deletes the missing notes and attachments from Obsidian on every device." >&2
-  echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$dir.service" >&2
-  echo "   Then put the whole folder back, every note and attachment, or unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$folder")" >&2
-  echo "   A download brings back only what the remote vault still has. Notes a sync already deleted come back from Obsidian Sync's version history or the owner's own copy (README, \"Obsidian vaults\")." >&2
-  missing=1
+  if [ ! -d "$folder" ]; then
+    echo "!! $dir: $folder is missing, but it is still linked to an Obsidian Sync vault. A sync that starts on an empty or part-filled folder there deletes the missing notes and attachments from Obsidian on every device." >&2
+    echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$dir.service" >&2
+    echo "   Then put the whole folder back, every note and attachment, or unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$folder")" >&2
+    echo "   A download brings back only what the remote vault still has. Notes a sync already deleted come back from Obsidian Sync's version history or the owner's own copy (README, \"Obsidian vaults\")." >&2
+  elif [ -n "$guarded" ] && [ ! -e "$folder/$LINKED_MARK" ]; then
+    echo "!! $dir: $folder is linked to an Obsidian Sync vault, but it has no $LINKED_MARK, the file this script writes when it links a folder. It may be a folder recreated in the vault's place, and a sync that starts on part of the notes deletes the rest from Obsidian on every device." >&2
+    echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$dir.service" >&2
+    echo "   If every note and attachment is in it, mark it: touch $(printf '%q' "$folder")/$LINKED_MARK" >&2
+    echo "   Otherwise move it aside and unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$folder")" >&2
+  else
+    linked_dirs+=("$dir")
+    continue
+  fi
+  unsafe=1
 done
-[ -z "$missing" ] || die "Do this for every vault named above, then run this again."
+[ -z "$unsafe" ] || die "Do this for every vault named above, then run this again."
 
 login_step="Owner's step: run ob login in a box-user session on their own laptop (ssh $BOX_USER@<box name>),
    with the screen share paused, and type the Obsidian email, password and any 2FA code it asks for.
@@ -229,17 +259,28 @@ for i in "${!VAULT_DIRS[@]}"; do
   # In the foreground on this terminal, so ob asks for the password itself.
   ob sync-setup --vault "$id" --path "$WORKSPACE/$dir" --device-name "Cloud box" ||
     die "ob sync-setup for $dir failed (its message is above). Run this again to retry"
+  : >"$WORKSPACE/$dir/$LINKED_MARK"
 done
+
+note_stray_units
+# A sync for a folder not in VAULTS acts only on a folder with a plain name,
+# as the box skill's steps make them, that is there.
+stray_folder() { # dir
+  [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != . && $1 != *..* ]] && [ -d "$WORKSPACE/$1" ]
+}
 
 mkdir -p "$UNITS"
 # bash -lc, because nvm's Node reaches PATH only through ~/.profile. A login
 # file could also export OBSIDIAN_AUTH_TOKEN, so the unit clears it and uses
 # the stored sign-in this script checked. WorkingDirectory stops a start in a
 # missing folder: ob would recreate it, read it as every note deleted, and
-# delete them from the remote vault. Exit 200 is systemd's own status for a
-# failed chdir, so a unit whose folder is missing stays failed until it is
-# started again, by hand or at the next boot, and a folder recreated before
-# then doesn't start a sync on part of it.
+# delete them from the remote vault. A start also needs LINKED_MARK in the
+# folder, which this script writes when it links one, so a folder recreated at
+# that path, empty or part-filled, doesn't start a sync on part of the vault.
+# A start on a missing or unmarked folder is skipped and leaves the unit
+# inactive, with nothing retrying it. Exit 200 is systemd's own status for a
+# failed chdir, so a folder that goes missing between the check and the start
+# also leaves the unit down.
 unit_text=$(
   cat <<'UNIT'
 [Unit]
@@ -250,6 +291,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/Workspace/%i
+ExecCondition=/usr/bin/test -e %h/Workspace/%i/.obsidian-sync-linked
 ExecStart=/bin/bash -lc 'unset OBSIDIAN_AUTH_TOKEN; exec ob sync --continuous --path %h/Workspace/%i'
 Restart=always
 RestartPreventExitStatus=200
@@ -259,9 +301,26 @@ RestartSec=30
 WantedBy=default.target
 UNIT
 )
-if [ "$(cat "$UNITS/obsidian-sync@.service" 2>/dev/null)" != "$unit_text" ]; then
+if [ "$(cat "$UNIT_FILE" 2>/dev/null)" != "$unit_text" ]; then
+  # The run that installs the check marks every folder already linked, so
+  # each sync starts as it did before. No later run marks one: that would pass
+  # a folder recreated since.
+  if [ -z "$guarded" ]; then
+    marking=(${linked_dirs[@]+"${linked_dirs[@]}"})
+    for dir in ${STRAY_DIRS[@]+"${STRAY_DIRS[@]}"}; do
+      if stray_folder "$dir"; then marking+=("$dir"); fi
+    done
+    for dir in ${marking[@]+"${marking[@]}"}; do
+      [ ! -e "$WORKSPACE/$dir/$LINKED_MARK" ] || continue
+      : >"$WORKSPACE/$dir/$LINKED_MARK"
+      echo "==> $dir: marked as linked ($LINKED_MARK)"
+    done
+  fi
   rm -rf "$STARTED"
-  printf '%s\n' "$unit_text" >"$UNITS/obsidian-sync@.service"
+  # Written whole, then moved into place: a unit cut short would read as one
+  # that doesn't check for LINKED_MARK.
+  printf '%s\n' "$unit_text" >"$UNIT_FILE.new"
+  mv "$UNIT_FILE.new" "$UNIT_FILE"
   systemctl --user daemon-reload
 fi
 
@@ -304,16 +363,13 @@ for dir in "${VAULT_DIRS[@]}"; do
   started=1
 done
 
-note_stray_units
-
 # A sync for a folder not in VAULTS, such as one a session added with the box
 # skill's steps, restarts for the same reasons, but its link isn't this
 # script's to track. Only a running one is restarted: one the owner stopped
 # stays stopped, and none is ever enabled or started.
 restarted_strays=()
 for dir in ${STRAY_DIRS[@]+"${STRAY_DIRS[@]}"}; do
-  [[ $dir =~ ^[A-Za-z0-9._-]+$ && $dir != . && $dir != *..* ]] || continue
-  [ -d "$WORKSPACE/$dir" ] || continue
+  stray_folder "$dir" || continue
   unit="obsidian-sync@$dir.service"
   systemctl --user is-active --quiet "$unit" || continue
   stamp="$STARTED/$dir.started"
@@ -366,7 +422,7 @@ for i in "${!checked[@]}"; do
   # The latest line that names a cause. ob reports the subscription and a
   # deleted vault through its sign-in error, "Failed to authenticate: <reason>",
   # so those are matched first.
-  cause=$(grep -E 'subscription to Obsidian Sync has expired|no longer exists|Vault not found|Encryption key not found|Another sync instance|No account logged in|Failed to authenticate' <<<"$log" | tail -1 || true)
+  cause=$(grep -E "subscription to Obsidian Sync has expired|no longer exists|Vault not found|Encryption key not found|Another sync instance|No account logged in|Failed to authenticate|Skipped due to 'exec-condition'" <<<"$log" | tail -1 || true)
   case $cause in
     *"subscription to Obsidian Sync has expired"*)
       echo "   Owner's step: the Obsidian Sync subscription has expired. Renew it in Obsidian's account settings$rerun." >&2
@@ -397,6 +453,14 @@ for i in "${!checked[@]}"; do
       ;;
     *"No account logged in"* | *"Failed to authenticate"*)
       echo "   Obsidian is signed out, or refused the stored sign-in. $refused_step" >&2
+      ;;
+    *"Skipped due to 'exec-condition'"*)
+      # A missing folder logs this line too (its chdir fails inside the
+      # condition), but this run has checked each folder is there, so only one
+      # gone during the settle wait gets this message.
+      echo "   Its start was skipped: $WORKSPACE/$dir has no $LINKED_MARK, so it may not be the folder that was linked. If every note and attachment is there: touch $(printf '%q' "$WORKSPACE/$dir")/$LINKED_MARK${rerun:-", then: systemctl --user restart $unit"}" >&2
+      # A skipped start doesn't retry.
+      retry=
       ;;
     *)
       echo "   The last lines of its journal:" >&2

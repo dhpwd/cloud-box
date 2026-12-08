@@ -75,7 +75,7 @@ If `~/.config/systemd/user/obsidian-sync@.service` is missing or `command -v ob`
 ob sync-setup --vault "<ID>" --path ~/Workspace/<dir> --device-name "Cloud box"
 ```
 
-3. Start its sync: `systemctl --user enable --now obsidian-sync@<dir>.service`. After 20 seconds, `systemctl --user is-active obsidian-sync@<dir>.service` prints `active`. If it doesn't, stop and show the owner `journalctl --user -u obsidian-sync@<dir>.service -n 30 --no-pager`
+3. Mark the folder as linked and start its sync: `touch ~/Workspace/<dir>/.obsidian-sync-linked && systemctl --user enable --now obsidian-sync@<dir>.service`. After 20 seconds, `systemctl --user is-active obsidian-sync@<dir>.service` prints `active`. If it doesn't, stop and show the owner `journalctl --user -u obsidian-sync@<dir>.service -n 30 --no-pager`
 4. Give it a Remote Control server with steps 2 to 4 of "A new project in the Claude apps"
 5. Obsidian Sync doesn't carry `.claude`. If the owner keeps one in the vault on their laptop, they run `find "<vault on the laptop>/.claude" \( -type l -o -type f -links +1 \)` there first, and only if it prints nothing, the copy line: `scp -r "<vault on the laptop>/.claude" <box user>@<box name>:Workspace/<dir>/`. `scp -r` follows links, which can lead to files such as a sign-in
 
@@ -117,3 +117,4 @@ If the server can't be reached at all, the owner signs in as root in the provide
 - Copy a whole vault folder into place: Obsidian Sync carries the notes, and a copy over a synced folder can overwrite newer ones
 - Move, rename or delete a vault's folder under `~/Workspace`, or recreate one that has gone missing, even by writing a note there: a sync that starts on an emptied or part-filled folder deletes the notes missing from it from the remote vault, the owner's phone and their laptop. Tell the owner about a missing one: their run of `optional/obsidian-sync.sh` names the recovery
 - Pass `--password` to `ob sync-setup`: an end-to-end encrypted vault's password is typed by the owner only, in their own box-user session
+- Create `.obsidian-sync-linked` in a folder, except at step 3 of "A new Obsidian vault": a sync starts only in a folder holding it, and one that starts on a recreated folder deletes the notes missing from it

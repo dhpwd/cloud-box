@@ -51,7 +51,8 @@ esac'
 # and each link sync-setup makes is a file in $STUB_DIR/ob/links named by the
 # vault ID, holding the folder. sync-setup reads an encryption password from
 # its standard input, as the real one prompts for it, and stores a key made
-# from it where the real one does.
+# from it where the real one does. With STUB_OB_SETUP_FAIL, it makes the folder
+# and then fails.
 stub ob 'st="$STUB_DIR/ob"; mkdir -p "$st/links"
 case $1 in
   --version) if [ -f "$st/version" ]; then cat "$st/version"; else echo "ob: command not found" >&2; exit 127; fi ;;
@@ -72,6 +73,7 @@ case $1 in
     while [ $# -gt 0 ]; do case $1 in --vault) id=$2; shift 2 ;; --path) path=$2; shift 2 ;; *) shift ;; esac; done
     read -r pw || pw=
     mkdir -p "$path" "$HOME/.config/obsidian-headless/sync/$id"
+    [ -z "${STUB_OB_SETUP_FAIL:-}" ] || { echo "Failed to set up sync: HTTP Error 500" >&2; exit 1; }
     printf "{\"encryptionKey\": \"key-of-%s\"}\n" "$pw" >"$HOME/.config/obsidian-headless/sync/$id/config.json"
     printf "%s" "$path" >"$st/links/$id" ;;
 esac'
@@ -152,14 +154,21 @@ stub id 'case $1 in -u) echo "${STUB_UID:-1000}" ;; -un) echo "${STUB_USER:-agen
 stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 stub loginctl 'echo "${STUB_LINGER:-yes}"'
 # A unit started or restarted is active from then on, unless STUB_DOWN is set
-# or $STUB_DIR/stays-down/<unit> exists. A unit reports it became active at
-# STUB_STARTED_AT, or now, and its own name as its main PID. Reading the start
-# time of the unit named in STUB_SHOW_FAILS fails with status 4.
+# or $STUB_DIR/stays-down/<unit> exists, or, as systemd skips it, an
+# obsidian-sync unit with an ExecCondition= line starts in a folder with no
+# link file. A unit reports it became active at STUB_STARTED_AT, or now, and
+# its own name as its main PID. Reading the start time of the unit named in
+# STUB_SHOW_FAILS fails with status 4.
 stub systemctl 'u=${!#}
 case " $* " in
   *" is-active "*) [ -z "${STUB_DOWN:-}" ] && { [ "${STUB_ACTIVE:-no}" = yes ] || [ -e "$STUB_DIR/active/$u" ]; } ;;
   *" start "* | *" restart "*) mkdir -p "$STUB_DIR/active"; rm -f "$STUB_DIR/active/$u"
     [ ! -e "$STUB_DIR/stays-down/$u" ] || exit 0
+    case $u in obsidian-sync@*.service)
+      d=${u#obsidian-sync@}
+      if grep -q "^ExecCondition=" "$HOME/.config/systemd/user/obsidian-sync@.service" 2>/dev/null &&
+        [ ! -e "$HOME/Workspace/${d%.service}/.obsidian-sync-linked" ]; then exit 0; fi ;;
+    esac
     touch "$STUB_DIR/active/$u" ;;
   *" show "*ActiveEnterTimestamp*) [ "$u" != "${STUB_SHOW_FAILS:-}" ] || exit 4; echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
   *" show "*) echo "$u" ;;
@@ -827,6 +836,8 @@ obsync() {
       bash "$REPO/optional/obsidian-sync.sh" 2>&1
 }
 OB_UNIT="$T/home/.config/systemd/user/obsidian-sync@.service"
+# The unit's check for the file that marks a folder as linked.
+OB_GUARD='ExecCondition=/usr/bin/test -e %h/Workspace/%i/.obsidian-sync-linked'
 leaks() { [[ $1 != *"$OB_TOKEN"* && $1 != *"$OB_PASSWORD"* ]]; }
 restarted_each_vault() {
   grep -qx 'systemctl --user restart obsidian-sync@notes.service' "$LOG" &&
@@ -838,16 +849,28 @@ ob_link() { # vault ID, folder
   mkdir -p "$2"
   printf '%s' "$2" >"$T/ob/links/$1"
 }
-# name, each expected text, --, then NAME=value overrides. Passes only if the
-# script stops before linking anything, writing a unit or starting a sync.
+# The unit file's text, or "none" if there is no file, so an empty one differs.
+ob_unit_state() {
+  if [ -e "$OB_UNIT" ]; then echo "file:$(cat "$OB_UNIT")"; else echo none; fi
+}
+# [--guarded] name, each expected text, --, then NAME=value overrides. Passes
+# only if the script stops before linking anything, writing or changing the
+# unit or starting a sync. With --guarded, for a box whose unit is installed,
+# it must also stop before the sign-in check.
 expect_ob_stop() {
-  local name=$1 out w wants=()
+  local name out w unit_before wants=() calls='^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)'
+  if [ "$1" = --guarded ]; then
+    calls="^ob sync-list-remote|$calls"
+    shift
+  fi
+  name=$1
   shift
   while [ "$1" != -- ]; do
     wants+=("$1")
     shift
   done
   shift
+  unit_before=$(ob_unit_state)
   if out=$(obsync "$@"); then
     bad "$name: exited 0" "$out"
     return
@@ -858,8 +881,8 @@ expect_ob_stop() {
       return
     fi
   done
-  if grep -qE '^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG" || [ -e "$OB_UNIT" ]; then
-    bad "$name: linked a vault, wrote a unit or started a sync before stopping" "$out"$'\n'"$(cat "$LOG")"
+  if grep -qE "$calls" "$LOG" || [ "$(ob_unit_state)" != "$unit_before" ]; then
+    bad "$name: made a call matching $calls, or changed the unit, before stopping" "$out"$'\n'"$(cat "$LOG")"
   elif ! leaks "$out"; then
     bad "$name: printed the sign-in token or a password" "$out"
   else
@@ -939,6 +962,74 @@ rm "$T/home/.config/obsidian-headless/auth_token"
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
 expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder before it checks the sign-in" \
   "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" --
+
+# The two vaults' first run, which installs the unit with its check and marks
+# each folder it links.
+ob_guarded() {
+  local out rc
+  ob_fixture
+  out=$(obsync) && rc=0 || rc=$?
+  if [ "$rc" -ne 0 ] || ! grep -qxF "$OB_GUARD" "$OB_UNIT" 2>/dev/null ||
+    [ ! -e "$T/home/Workspace/notes/.obsidian-sync-linked" ] || [ ! -e "$T/home/Workspace/journal/.obsidian-sync-linked" ]; then
+    bad "ob_guarded: the setup run failed or left no unit check or no link files, so the test after it checks nothing" "exit $rc"$'\n'"$out"
+  fi
+  : >"$LOG"
+}
+# A linked vault whose folder has no link file: the lines the stop prints for
+# <dir>.
+ob_unmarked_lines() {
+  local p="$T/home/Workspace/$1"
+  printf '%s\n' \
+    "!! $1: $p is linked to an Obsidian Sync vault, but it has no .obsidian-sync-linked, the file this script writes when it links a folder. It may be a folder recreated in the vault's place, and a sync that starts on part of the notes deletes the rest from Obsidian on every device." \
+    "   First stop its sync: systemctl --user disable --now obsidian-sync@$1.service" \
+    "   If every note and attachment is in it, mark it: touch $(printf '%q' "$p")/.obsidian-sync-linked" \
+    "   Otherwise move it aside and unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$p")"
+}
+ob_guarded
+rm -f "$T/home/Workspace/notes/.obsidian-sync-linked"
+expect_ob_stop --guarded "obsidian-sync.sh stops on a linked vault's folder with no link file once the unit checks for one, naming its unit's stop and then the recovery" \
+  "$(ob_unmarked_lines notes)"$'\n'"$ob_missing_stop" --
+if [ -e "$T/home/Workspace/notes/.obsidian-sync-linked" ]; then
+  bad "obsidian-sync.sh leaves a linked folder with no link file unmarked when it stops"
+else
+  ok "obsidian-sync.sh leaves a linked folder with no link file unmarked when it stops"
+fi
+# A unit file it can't read may be one that checks for the link file, and so
+# may one in a folder it can't search.
+for blocked in "$OB_UNIT" "${OB_UNIT%/*}"; do
+  ob_guarded
+  rm -f "$T/home/Workspace/notes/.obsidian-sync-linked"
+  mode=$(stat -c %a "$blocked")
+  chmod 000 "$blocked"
+  out=$(obsync) && rc=0 || rc=$?
+  empty=$(obsync REPOS="app=example-org/app" VAULTS=) && rc_empty=0 || rc_empty=$?
+  chmod "$mode" "$blocked"
+  name="obsidian-sync.sh stops when it can't read the installed unit (${blocked##*/} blocked), marking no folder"
+  if [ "$rc" -eq 0 ] || [[ $out != *"Can't read $OB_UNIT"* ]] || [ -e "$T/home/Workspace/notes/.obsidian-sync-linked" ] ||
+    ! grep -qxF "$OB_GUARD" "$OB_UNIT" || grep -qE '^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG"; then
+    bad "$name" "exit $rc"$'\n'"$out"
+  elif [ "$rc_empty" -ne 0 ] || [[ $empty != *"==> VAULTS is empty: no vaults to sync"* ]]; then
+    bad "$name: an empty VAULTS no longer exits before the unit check" "exit $rc_empty"$'\n'"$empty"
+  else
+    ok "$name, and an empty VAULTS still exits before the check"
+  fi
+done
+ob_guarded
+rm -f "$T/home/Workspace/notes/.obsidian-sync-linked" "$T/home/.config/obsidian-headless/auth_token"
+expect_ob_stop --guarded "obsidian-sync.sh stops on a linked vault's folder with no link file before it checks the sign-in" \
+  "$(ob_unmarked_lines notes)"$'\n'"$ob_missing_stop" --
+ob_guarded
+rm -r "$T/home/Workspace/notes"
+rm -f "$T/home/Workspace/journal/.obsidian-sync-linked"
+expect_ob_stop --guarded "obsidian-sync.sh names a linked vault's missing folder and another's folder with no link file in one run" \
+  "$(ob_missing_lines notes)"$'\n'"$(ob_unmarked_lines journal)"$'\n'"$ob_missing_stop" --
+ob_guarded
+out=$(obsync) && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] || [[ $out == *"!!"* ]]; then
+  bad "obsidian-sync.sh doesn't stop on linked folders that hold their link file" "$out"
+else
+  ok "obsidian-sync.sh doesn't stop on linked folders that hold their link file"
+fi
 ob_fixture
 ob_link id-team "$T/home/Workspace/notes"
 expect_ob_stop "obsidian-sync.sh stops on a dir linked to another vault, naming the unlink and the merge it would make" \
@@ -984,6 +1075,15 @@ else
 fi
 
 ob_fixture
+out=$(obsync STUB_OB_SETUP_FAIL=1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] || [[ $out != *"ob sync-setup for notes failed"* ]] || [ ! -d "$T/home/Workspace/notes" ] ||
+  [ -e "$T/home/Workspace/notes/.obsidian-sync-linked" ]; then
+  bad "obsidian-sync.sh writes no link file in a folder whose sync-setup failed" "$out"$'\n'"$(ls -A "$T/home/Workspace/notes" 2>&1)"
+else
+  ok "obsidian-sync.sh writes no link file in a folder whose sync-setup failed"
+fi
+
+ob_fixture
 rm "$T/ob/version"
 first=$(obsync REPOS="app=org/app") && rc=0 || rc=$?
 setups=$(grep '^ob sync-setup' "$LOG" || true)
@@ -995,8 +1095,11 @@ elif [ "$setups" != "ob sync-setup --vault id-notes --path $T/home/Workspace/not
   bad "obsidian-sync.sh first run links each vault once, by its resolved ID" "$setups"
 elif [ ! -f "$OB_UNIT" ] || ! grep -qxF "ExecStart=/bin/bash -lc 'unset OBSIDIAN_AUTH_TOKEN; exec ob sync --continuous --path %h/Workspace/%i'" "$OB_UNIT"; then
   bad "obsidian-sync.sh first run writes the unit" "$(cat "$OB_UNIT" 2>&1)"
-elif ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qxF 'RestartPreventExitStatus=200' "$OB_UNIT"; then
-  bad "obsidian-sync.sh first run's unit starts only in a folder that exists, and stays down without one" "$(cat "$OB_UNIT")"
+elif ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qxF 'RestartPreventExitStatus=200' "$OB_UNIT" ||
+  ! grep -qxF "$OB_GUARD" "$OB_UNIT"; then
+  bad "obsidian-sync.sh first run's unit starts only in a folder that exists and holds its link file, and stays down without one" "$(cat "$OB_UNIT")"
+elif [ ! -f "$T/home/Workspace/notes/.obsidian-sync-linked" ] || [ ! -f "$T/home/Workspace/journal/.obsidian-sync-linked" ]; then
+  bad "obsidian-sync.sh first run writes the link file in each folder it links" "$(ls -A "$T/home/Workspace"/* 2>&1)"
 elif ! restarted_each_vault; then
   bad "obsidian-sync.sh first run starts each unit" "$(cat "$LOG")"
 elif [[ $first != *"notes ($T/home/Workspace/notes): Personal Notes, active"* || $first != *"journal ($T/home/Workspace/journal): Journal, active"* ]]; then
@@ -1008,7 +1111,7 @@ elif [[ $first != *"so a vault's"$'\n'".obsidian settings stay where they are un
 elif ! leaks "$first"; then
   bad "obsidian-sync.sh first run prints no sign-in token or password" "$first"
 else
-  ok "obsidian-sync.sh first run installs the client, links each vault once by ID and starts each unit"
+  ok "obsidian-sync.sh first run installs the client, links each vault once by ID, marks its folder and starts each unit"
 fi
 
 : >"$LOG"
@@ -1093,20 +1196,59 @@ else
   bad "obsidian-sync.sh names a running unit for a vault no longer in VAULTS, and restarts it after a unit-file change" "$fixed"$'\n'"$(cat "$LOG")"
 fi
 
-# Boxes built before the unit kept a sync whose folder is missing down, and
-# before it named a working directory.
-for older in RestartPreventExitStatus 'WorkingDirectory RestartPreventExitStatus'; do
+# Boxes built before the unit checked for the link file, before it kept a sync
+# whose folder is missing down, and before it named a working directory.
+for older in ExecCondition 'ExecCondition RestartPreventExitStatus' 'ExecCondition WorkingDirectory RestartPreventExitStatus'; do
   : >"$LOG"
   for line in $older; do sed -i "/^$line=/d" "$OB_UNIT"; done
   upgraded=$(obsync REPOS="app=org/app") && rc=0 || rc=$?
   name="obsidian-sync.sh rewrites an older box's unit without ${older// / or } and restarts every sync"
   if [ "$rc" -ne 0 ] || ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qxF 'RestartPreventExitStatus=200' "$OB_UNIT" ||
+    ! grep -qxF "$OB_GUARD" "$OB_UNIT" ||
     ! grep -qx 'systemctl --user daemon-reload' "$LOG" || grep -q '^ob sync-setup' "$LOG" || ! restarted_each_vault; then
     bad "$name" "$upgraded"$'\n'"$(cat "$LOG")"
   else
     ok "$name"
   fi
 done
+
+# A box whose unit predates the check: notes is linked with no link file, side
+# is a running sync a session added, and journal's file is left from a run that
+# marked it and then stopped.
+ob_guarded
+rm -f "$T/home/Workspace/notes/.obsidian-sync-linked"
+sed -i '/^ExecCondition=/d' "$OB_UNIT"
+mkdir -p "$T/home/Workspace/side"
+touch "$T/active/obsidian-sync@side.service"
+out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active") && rc=0 || rc=$?
+name="obsidian-sync.sh marks each linked folder and each other sync's folder as it installs the unit's check, then restarts every sync"
+if [ "$rc" -ne 0 ] || [[ $out == *"!!"* ]] || ! grep -qxF "$OB_GUARD" "$OB_UNIT" ||
+  ! grep -qx 'systemctl --user daemon-reload' "$LOG" || ! restarted_each_vault ||
+  [ "$(unit_calls side)" != 'systemctl --user restart obsidian-sync@side.service' ]; then
+  bad "$name" "$out"$'\n'"$(cat "$LOG")"
+elif [ ! -f "$T/home/Workspace/notes/.obsidian-sync-linked" ] || [ ! -f "$T/home/Workspace/side/.obsidian-sync-linked" ] ||
+  [[ $out != *"==> notes: marked as linked (.obsidian-sync-linked)"*"==> notes: (re)starting its sync"* ||
+  $out != *"==> side: marked as linked (.obsidian-sync-linked)"*"==> side (not in VAULTS): (re)starting its sync"* ||
+  $out == *"==> journal: marked"* ]]; then
+  bad "$name: the link files" "$out"
+else
+  ok "$name"
+fi
+
+# Once the unit has the check, rewriting it marks nothing: side's sync lost its
+# link file while running, so its restart is skipped.
+ob_guarded
+mkdir -p "$T/home/Workspace/side"
+touch "$T/active/obsidian-sync@side.service"
+echo "# edited by hand" >>"$OB_UNIT"
+out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="obsidian-sync@side.service: Skipped due to 'exec-condition'.") && rc=0 || rc=$?
+name="obsidian-sync.sh marks no folder when it rewrites a unit that already checks for the link file, and names the skipped start"
+if [ "$rc" -ne 1 ] || grep -q 'edited by hand' "$OB_UNIT" || [ -e "$T/home/Workspace/side/.obsidian-sync-linked" ] ||
+  [[ $out == *"marked as linked"* || $out != *"!! side: not active"$'\n'"   Its start was skipped: $T/home/Workspace/side has no .obsidian-sync-linked"* ]]; then
+  bad "$name" "exit $rc"$'\n'"$out"
+else
+  ok "$name"
+fi
 
 # A unit that is down after the wait: ob puts the subscription and a deleted
 # vault behind its sign-in error, so each is named by its own cause.
@@ -1142,6 +1284,9 @@ ob_down "obsidian-sync.sh names the unlink and a rerun for a missing encryption 
   "Encryption key not found. Run setup again." \
   "   The vault's stored encryption key is missing. Unlink it, then run this again and the owner types the encryption password:
      ob sync-unlink --path $T/home/Workspace/notes"
+ob_down "obsidian-sync.sh names a start skipped for want of the link file, with the touch and a rerun, on a vault in VAULTS" \
+  "obsidian-sync@notes.service: Skipped due to 'exec-condition'." \
+  "   Its start was skipped: $T/home/Workspace/notes has no .obsidian-sync-linked, so it may not be the folder that was linked. If every note and attachment is there: touch $(printf '%q' "$T/home/Workspace/notes")/.obsidian-sync-linked, then run this again"
 
 # A sync that started under an earlier pin restarts, even with the pinned
 # client already installed.
@@ -1185,14 +1330,12 @@ fi
 # <dir> given is a folder in ~/Workspace whose unit is running.
 ob_records="$T/home/.config/obsidian-sync/started"
 ob_strays() {
-  ob_fixture
-  obsync >/dev/null || true
+  ob_guarded
   local d
   for d; do
     mkdir -p "$T/home/Workspace/$d"
-    touch "$T/active/obsidian-sync@$d.service"
+    touch "$T/home/Workspace/$d/.obsidian-sync-linked" "$T/active/obsidian-sync@$d.service"
   done
-  : >"$LOG"
 }
 ob_stray_line="==> side (not in VAULTS): (re)starting its sync – "
 
@@ -1275,10 +1418,10 @@ ob_stray_stays_down() {
   touch "$T/stays-down/obsidian-sync@side.service"
 }
 ob_stray_retry="   side isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status obsidian-sync@side.service"
-ob_stray_down() { # name, journal, expected text
-  local out st
+ob_stray_down() { # name, journal, expected text, then what ends the output after it (default: the retry line)
+  local out st tail=${4-$'\n'"$ob_stray_retry"}
   out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="$2") && st=0 || st=$?
-  if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'* || $out != *"$3"$'\n'"$ob_stray_retry" ]]; then
+  if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'* || $out != *"$3$tail" ]]; then
     bad "$1" "exit $st"$'\n'"$out"
   elif [[ $3 != *"run this again"* && $out == *"run this again"* ]]; then
     bad "$1: names a rerun" "$out"
@@ -1327,6 +1470,10 @@ ob_stray_down "obsidian-sync.sh prints no part of a linked vault ID that holds a
   "Encryption key not found. Run setup again." \
   "     ob sync-setup --vault \"<ID>\" --path $T/home/Workspace/side --device-name \"Cloud box\"
    ob sync-list-remote lists the vault IDs."
+ob_stray_stays_down
+ob_stray_down "obsidian-sync.sh names a skipped start of a restarted sync not in VAULTS with the touch and its restart, and no retry line" \
+  "obsidian-sync@side.service: Skipped due to 'exec-condition'." \
+  "   Its start was skipped: $T/home/Workspace/side has no .obsidian-sync-linked, so it may not be the folder that was linked. If every note and attachment is there: touch $(printf '%q' "$T/home/Workspace/side")/.obsidian-sync-linked, then: systemctl --user restart obsidian-sync@side.service" ""
 ob_stray_stays_down
 ob_stray_down "obsidian-sync.sh keeps the sign-in steps' rerun for a restarted sync not in VAULTS, and ends with its retry line" \
   "Failed to authenticate: Invalid token" \
