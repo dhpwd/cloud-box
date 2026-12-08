@@ -151,9 +151,8 @@ stub ip6tables 'echo "-P INPUT DROP"'
 stub id 'case $1 in -u) echo "${STUB_UID:-1000}" ;; -un) echo "${STUB_USER:-agent}" ;; *) exec /usr/bin/id "$@" ;; esac'
 stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 stub loginctl 'echo "${STUB_LINGER:-yes}"'
-# A unit started or restarted is active from then on, unless STUB_DOWN is set,
-# $STUB_DIR/stays-down/<unit> exists, or it is a sync whose unit file names a
-# working directory that is missing. A unit reports it became active at
+# A unit started or restarted is active from then on, unless STUB_DOWN is set
+# or $STUB_DIR/stays-down/<unit> exists. A unit reports it became active at
 # STUB_STARTED_AT, or now, and its own name as its main PID. Reading the start
 # time of the unit named in STUB_SHOW_FAILS fails with status 4.
 stub systemctl 'u=${!#}
@@ -161,10 +160,6 @@ case " $* " in
   *" is-active "*) [ -z "${STUB_DOWN:-}" ] && { [ "${STUB_ACTIVE:-no}" = yes ] || [ -e "$STUB_DIR/active/$u" ]; } ;;
   *" start "* | *" restart "*) mkdir -p "$STUB_DIR/active"; rm -f "$STUB_DIR/active/$u"
     [ ! -e "$STUB_DIR/stays-down/$u" ] || exit 0
-    case $u in obsidian-sync@*)
-      d=${u#obsidian-sync@}
-      if grep -qsx "WorkingDirectory=%h/Workspace/%i" "$HOME/.config/systemd/user/obsidian-sync@.service" && [ ! -d "$HOME/Workspace/${d%.service}" ]; then exit 0; fi ;;
-    esac
     touch "$STUB_DIR/active/$u" ;;
   *" show "*ActiveEnterTimestamp*) [ "$u" != "${STUB_SHOW_FAILS:-}" ] || exit 4; echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
   *" show "*) echo "$u" ;;
@@ -789,8 +784,14 @@ restarted_each_vault() {
   grep -qx 'systemctl --user restart obsidian-sync@notes.service' "$LOG" &&
     grep -qx 'systemctl --user restart obsidian-sync@journal.service' "$LOG"
 }
+# Links a folder as sync-setup does, which makes the folder. A link to a
+# missing folder in VAULTS meets the missing-folder stop before any other.
+ob_link() { # vault ID, folder
+  mkdir -p "$2"
+  printf '%s' "$2" >"$T/ob/links/$1"
+}
 # name, each expected text, --, then NAME=value overrides. Passes only if the
-# script stops before linking anything or writing a unit.
+# script stops before linking anything, writing a unit or starting a sync.
 expect_ob_stop() {
   local name=$1 out w wants=()
   shift
@@ -809,8 +810,8 @@ expect_ob_stop() {
       return
     fi
   done
-  if grep -q '^ob sync-setup' "$LOG" || [ -e "$OB_UNIT" ]; then
-    bad "$name: linked a vault or wrote a unit before stopping" "$out"$'\n'"$(cat "$LOG")"
+  if grep -qE '^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG" || [ -e "$OB_UNIT" ]; then
+    bad "$name: linked a vault, wrote a unit or started a sync before stopping" "$out"$'\n'"$(cat "$LOG")"
   elif ! leaks "$out"; then
     bad "$name: printed the sign-in token or a password" "$out"
   else
@@ -844,8 +845,7 @@ expect_ob_stop "obsidian-sync.sh stops on two dirs that resolve to one vault" \
 # The later entry's folder holds the link, so the link checks alone would send
 # the owner to free it.
 ob_fixture
-mkdir -p "$T/home/Workspace/again"
-printf '%s' "$T/home/Workspace/again" >"$T/ob/links/id-notes"
+ob_link id-notes "$T/home/Workspace/again"
 expect_ob_stop "obsidian-sync.sh names two entries for one vault before any link the second one holds" \
   "VAULTS entries notes and again both name the remote vault Personal Notes (id-notes)" \
   "It is linked to $T/home/Workspace/again now" -- VAULTS="notes=Personal Notes; again=id-notes"
@@ -865,20 +865,10 @@ ob_missing_lines() {
 }
 ob_missing_stop="!! Do this for every vault named above, then run this again."
 ob_fixture
-mkdir -p "$T/home/Workspace/journal"
+ob_link id-journal "$T/home/Workspace/journal"
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
-printf '%s' "$T/home/Workspace/journal" >"$T/ob/links/id-journal"
-name="obsidian-sync.sh stops on a linked vault whose folder is missing, naming its unit's stop and then the recovery"
-if out=$(obsync); then
-  bad "$name: exited 0" "$out"
-elif [ "$out" != "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" ]; then
-  bad "$name" "$out"
-elif grep -qE '^ob sync-(list-remote|setup)|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG" ||
-  [ -e "$OB_UNIT" ] || [ -e "$T/home/Workspace/notes" ]; then
-  bad "$name: checked the sign-in, linked, wrote a unit, started a sync or made the folder first" "$out"$'\n'"$(cat "$LOG")"
-else
-  ok "$name"
-fi
+expect_ob_stop "obsidian-sync.sh stops on a linked vault whose folder is missing, naming its unit's stop and then the recovery" \
+  "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" --
 ob_fixture
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
 printf '%s' "$T/home/Workspace/journal" >"$T/ob/links/id-journal"
@@ -899,8 +889,7 @@ printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
 expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder that is also a repo, rather than sending the owner to clone into it" \
   "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" -- REPOS="notes=org/notes"
 ob_fixture
-mkdir -p "$T/home/Workspace/notes"
-printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-team"
+ob_link id-team "$T/home/Workspace/notes"
 expect_ob_stop "obsidian-sync.sh stops on a dir linked to another vault, naming the unlink and the merge it would make" \
   "$T/home/Workspace/notes is linked to the remote vault Team (id-team), not Personal Notes (id-notes)" \
   "ob sync-unlink --path $T/home/Workspace/notes" \
@@ -913,8 +902,7 @@ expect_ob_stop "obsidian-sync.sh stops on a vault linked to another folder, nami
   "systemctl --user disable --now obsidian-sync@elsewhere.service" "ob sync-unlink --path $T/home/Workspace/elsewhere" --
 # The folder to free is the one another entry wants for another vault.
 ob_fixture
-mkdir -p "$T/home/Workspace/notes"
-printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
+ob_link id-notes "$T/home/Workspace/notes"
 expect_ob_stop "obsidian-sync.sh warns that a folder it says to free will merge into the vault VAULTS now names for it" \
   "The remote vault Personal Notes (id-notes) is already linked to $T/home/Workspace/notes" \
   "VAULTS names it for Team, so the next run links it there and merges those notes in" -- VAULTS="archive=Personal Notes; notes=Team"
