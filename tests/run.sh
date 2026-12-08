@@ -691,20 +691,32 @@ else
   ok "03-repos.sh names a failed pull and installs nothing on top of it"
 fi
 
-# A folder that isn't a clone: app holds a note, as a vault's folder would, and
-# api is empty.
+# A folder that isn't a clone: app holds a note, as a vault's folder would, or
+# only a file whose name is a newline, and api is empty.
+for f in note.md $'\n'; do
+  fresh_home
+  mkdir -p "$T/home/Workspace/app" "$T/home/Workspace/api"
+  touch "$T/home/Workspace/app/$f"
+  name="03-repos.sh names a folder holding $(printf '%q' "$f") that isn't a clone, clones nothing into it, and clones into an empty one"
+  if out=$(run bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1); then
+    bad "$name: exited 0" "$out"
+  elif [[ $out != *"!!   app: ~/Workspace/app already holds files and isn't a git clone, so example-org/app can't be cloned into it. If it is a vault this box syncs, stop and unlink its sync first (README, \"Obsidian vaults\"). Then move the folder aside and run this again"* ]] ||
+    grep -q '^gh repo clone example-org/app ' "$LOG"; then
+    bad "$name: no stop named, or a clone into it" "$out"$'\n'"$(cat "$LOG")"
+  elif ! grep -qx "gh repo clone example-org/api-server $T/home/Workspace/api" "$LOG" || [ ! -d "$T/home/Workspace/api/.git" ]; then
+    bad "$name: the empty folder wasn't cloned" "$out"$'\n'"$(cat "$LOG")"
+  else
+    ok "$name"
+  fi
+done
+# A linked worktree or a --separate-git-dir clone, whose .git is a file.
 fresh_home
-mkdir -p "$T/home/Workspace/app" "$T/home/Workspace/api"
-touch "$T/home/Workspace/app/note.md"
-if out=$(run bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1); then
-  bad "03-repos.sh stops on a folder that holds files and isn't a clone: exited 0" "$out"
-elif [[ $out != *"!!   app: ~/Workspace/app already holds files and isn't a git clone, so example-org/app can't be cloned into it. If it is a vault this box syncs, stop and unlink its sync first (README, \"Obsidian vaults\"). Then move the folder aside and run this again"* ]] ||
-  grep -q '^gh repo clone example-org/app ' "$LOG"; then
-  bad "03-repos.sh names a folder that holds files and isn't a clone, and clones nothing into it" "$out"$'\n'"$(cat "$LOG")"
-elif ! grep -qx "gh repo clone example-org/api-server $T/home/Workspace/api" "$LOG" || [ ! -d "$T/home/Workspace/api/.git" ]; then
-  bad "03-repos.sh clones into an empty folder" "$out"$'\n'"$(cat "$LOG")"
+mkdir -p "$T/home/Workspace/app/.git" "$T/home/Workspace/api"
+echo "gitdir: $T/elsewhere" >"$T/home/Workspace/api/.git"
+if ! out=$(run bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1) || [[ $out != *"==> api exists, pulling"* ]] || grep -q '^gh repo clone' "$LOG"; then
+  bad "03-repos.sh pulls a checkout whose .git is a file" "$out"$'\n'"$(cat "$LOG")"
 else
-  ok "03-repos.sh names a folder that holds files and isn't a clone, clones nothing into it, and clones into an empty one"
+  ok "03-repos.sh pulls a checkout whose .git is a file"
 fi
 
 fresh_home
