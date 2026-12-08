@@ -8,12 +8,12 @@
 #
 # A sync starts only in a folder holding .obsidian-sync-linked, which this
 # script writes when it links the folder and Obsidian Sync never carries. It
-# installs the client, then stops on a linked vault whose folder is missing or
-# has no such file, naming the recovery for each: a sync on an empty or
-# part-filled folder there deletes the missing notes on every device. Then it
-# checks the owner's Obsidian sign-in, stopping for `ob login` without one. It
-# never passes a password, email or 2FA code to `ob`, and never reads `ob`'s
-# stored sign-in or a vault's stored key.
+# installs the client, then stops on a linked vault whose folder is missing or,
+# once the unit checks for the file, has no such file, naming the recovery for
+# each: a sync on an empty or part-filled folder there deletes the missing
+# notes on every device. Then it checks the owner's Obsidian sign-in, stopping
+# for `ob login` without one. It never passes a password, email or 2FA code to
+# `ob`, and never reads `ob`'s stored sign-in or a vault's stored key.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/../scripts/lib.sh"
@@ -47,7 +47,10 @@ UNIT_FILE="$UNITS/obsidian-sync@.service"
 # Set once the installed unit checks for LINKED_MARK. Until then, a linked
 # folder may lack it: the run that installs the check marks those first.
 guarded=
-if grep -q '^ExecCondition=' "$UNIT_FILE" 2>/dev/null; then guarded=1; fi
+if [ -e "$UNIT_FILE" ]; then
+  installed_unit=$(cat "$UNIT_FILE") || die "Can't read $UNIT_FILE (the message is above), so this can't tell whether it checks for $LINKED_MARK"
+  if grep -q '^ExecCondition=' <<<"$installed_unit"; then guarded=1; fi
+fi
 
 # Names each unit for a folder not in VAULTS, and lists those folders in
 # STRAY_DIRS.
@@ -310,7 +313,10 @@ if [ "$(cat "$UNIT_FILE" 2>/dev/null)" != "$unit_text" ]; then
     done
   fi
   rm -rf "$STARTED"
-  printf '%s\n' "$unit_text" >"$UNIT_FILE"
+  # Written whole, then moved into place: a unit cut short would read as one
+  # that doesn't check for LINKED_MARK.
+  printf '%s\n' "$unit_text" >"$UNIT_FILE.new"
+  mv "$UNIT_FILE.new" "$UNIT_FILE"
   systemctl --user daemon-reload
 fi
 

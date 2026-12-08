@@ -154,14 +154,21 @@ stub id 'case $1 in -u) echo "${STUB_UID:-1000}" ;; -un) echo "${STUB_USER:-agen
 stub runuser 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"'
 stub loginctl 'echo "${STUB_LINGER:-yes}"'
 # A unit started or restarted is active from then on, unless STUB_DOWN is set
-# or $STUB_DIR/stays-down/<unit> exists. A unit reports it became active at
-# STUB_STARTED_AT, or now, and its own name as its main PID. Reading the start
-# time of the unit named in STUB_SHOW_FAILS fails with status 4.
+# or $STUB_DIR/stays-down/<unit> exists, or, as systemd skips it, an
+# obsidian-sync unit with an ExecCondition= line starts in a folder with no
+# link file. A unit reports it became active at STUB_STARTED_AT, or now, and
+# its own name as its main PID. Reading the start time of the unit named in
+# STUB_SHOW_FAILS fails with status 4.
 stub systemctl 'u=${!#}
 case " $* " in
   *" is-active "*) [ -z "${STUB_DOWN:-}" ] && { [ "${STUB_ACTIVE:-no}" = yes ] || [ -e "$STUB_DIR/active/$u" ]; } ;;
   *" start "* | *" restart "*) mkdir -p "$STUB_DIR/active"; rm -f "$STUB_DIR/active/$u"
     [ ! -e "$STUB_DIR/stays-down/$u" ] || exit 0
+    case $u in obsidian-sync@*.service)
+      d=${u#obsidian-sync@}
+      if grep -q "^ExecCondition=" "$HOME/.config/systemd/user/obsidian-sync@.service" 2>/dev/null &&
+        [ ! -e "$HOME/Workspace/${d%.service}/.obsidian-sync-linked" ]; then exit 0; fi ;;
+    esac
     touch "$STUB_DIR/active/$u" ;;
   *" show "*ActiveEnterTimestamp*) [ "$u" != "${STUB_SHOW_FAILS:-}" ] || exit 4; echo "@${STUB_STARTED_AT:-$(date +%s)}" ;;
   *" show "*) echo "$u" ;;
@@ -842,6 +849,10 @@ ob_link() { # vault ID, folder
   mkdir -p "$2"
   printf '%s' "$2" >"$T/ob/links/$1"
 }
+# The unit file's text, or "none" if there is no file, so an empty one differs.
+ob_unit_state() {
+  if [ -e "$OB_UNIT" ]; then echo "file:$(cat "$OB_UNIT")"; else echo none; fi
+}
 # [--guarded] name, each expected text, --, then NAME=value overrides. Passes
 # only if the script stops before linking anything, writing or changing the
 # unit or starting a sync. With --guarded, for a box whose unit is installed,
@@ -859,7 +870,7 @@ expect_ob_stop() {
     shift
   done
   shift
-  unit_before=$(cat "$OB_UNIT" 2>/dev/null || true)
+  unit_before=$(ob_unit_state)
   if out=$(obsync "$@"); then
     bad "$name: exited 0" "$out"
     return
@@ -870,7 +881,7 @@ expect_ob_stop() {
       return
     fi
   done
-  if grep -qE "$calls" "$LOG" || [ "$(cat "$OB_UNIT" 2>/dev/null)" != "$unit_before" ]; then
+  if grep -qE "$calls" "$LOG" || [ "$(ob_unit_state)" != "$unit_before" ]; then
     bad "$name: made a call matching $calls, or changed the unit, before stopping" "$out"$'\n'"$(cat "$LOG")"
   elif ! leaks "$out"; then
     bad "$name: printed the sign-in token or a password" "$out"
@@ -955,8 +966,13 @@ expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder before
 # The two vaults' first run, which installs the unit with its check and marks
 # each folder it links.
 ob_guarded() {
+  local out
   ob_fixture
-  obsync >/dev/null || true
+  out=$(obsync) || true
+  if ! grep -qxF "$OB_GUARD" "$OB_UNIT" 2>/dev/null || [ ! -e "$T/home/Workspace/notes/.obsidian-sync-linked" ] ||
+    [ ! -e "$T/home/Workspace/journal/.obsidian-sync-linked" ]; then
+    bad "ob_guarded: the setup run left no unit check or no link files, so the test after it checks nothing" "$out"
+  fi
   : >"$LOG"
 }
 # A linked vault whose folder has no link file: the lines the stop prints for
@@ -977,6 +993,19 @@ if [ -e "$T/home/Workspace/notes/.obsidian-sync-linked" ]; then
   bad "obsidian-sync.sh leaves a linked folder with no link file unmarked when it stops"
 else
   ok "obsidian-sync.sh leaves a linked folder with no link file unmarked when it stops"
+fi
+# A unit file it can't read may be one that checks for the link file.
+ob_guarded
+rm -f "$T/home/Workspace/notes/.obsidian-sync-linked"
+chmod 000 "$OB_UNIT"
+out=$(obsync) && rc=0 || rc=$?
+chmod 644 "$OB_UNIT"
+name="obsidian-sync.sh stops when it can't read the installed unit, marking no folder"
+if [ "$rc" -eq 0 ] || [[ $out != *"Can't read $OB_UNIT"* ]] || [ -e "$T/home/Workspace/notes/.obsidian-sync-linked" ] ||
+  ! grep -qxF "$OB_GUARD" "$OB_UNIT" || grep -qE '^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG"; then
+  bad "$name" "exit $rc"$'\n'"$out"
+else
+  ok "$name"
 fi
 ob_guarded
 rm -f "$T/home/Workspace/notes/.obsidian-sync-linked" "$T/home/.config/obsidian-headless/auth_token"
@@ -1200,17 +1229,18 @@ else
 fi
 
 # Once the unit has the check, rewriting it marks nothing: side's sync lost its
-# link file while running.
+# link file while running, so its restart is skipped.
 ob_guarded
 mkdir -p "$T/home/Workspace/side"
 touch "$T/active/obsidian-sync@side.service"
 echo "# edited by hand" >>"$OB_UNIT"
-out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active") && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] || grep -q 'edited by hand' "$OB_UNIT" || [ -e "$T/home/Workspace/side/.obsidian-sync-linked" ] ||
-  [[ $out == *"marked as linked"* ]]; then
-  bad "obsidian-sync.sh marks no folder when it rewrites a unit that already checks for the link file" "$out"
+out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="obsidian-sync@side.service: Skipped due to 'exec-condition'.") && rc=0 || rc=$?
+name="obsidian-sync.sh marks no folder when it rewrites a unit that already checks for the link file, and names the skipped start"
+if [ "$rc" -ne 1 ] || grep -q 'edited by hand' "$OB_UNIT" || [ -e "$T/home/Workspace/side/.obsidian-sync-linked" ] ||
+  [[ $out == *"marked as linked"* || $out != *"!! side: not active"$'\n'"   Its start was skipped: $T/home/Workspace/side has no .obsidian-sync-linked"* ]]; then
+  bad "$name" "exit $rc"$'\n'"$out"
 else
-  ok "obsidian-sync.sh marks no folder when it rewrites a unit that already checks for the link file"
+  ok "$name"
 fi
 
 # A unit that is down after the wait: ob puts the subscription and a deleted
@@ -1297,7 +1327,7 @@ ob_strays() {
   local d
   for d; do
     mkdir -p "$T/home/Workspace/$d"
-    touch "$T/active/obsidian-sync@$d.service"
+    touch "$T/home/Workspace/$d/.obsidian-sync-linked" "$T/active/obsidian-sync@$d.service"
   done
 }
 ob_stray_line="==> side (not in VAULTS): (re)starting its sync – "
