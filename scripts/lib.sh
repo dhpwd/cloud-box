@@ -163,7 +163,7 @@ read_inputs() {
     fi
     [ "$dir" = "$entry" ] || [[ $agent =~ ^[A-Za-z0-9._-]+$ ]] || die "RC_REPOS entry '$entry': '$agent' is not an agent name"
     [ "$RC_SPAWN" != worktree ] || in_list "$dir" ${REPO_DIRS[@]+"${REPO_DIRS[@]}"} ||
-      die "RC_SPAWN=worktree: the Remote Control entry '$entry' is a vault with no git repository, and worktree mode needs a git repository. Use RC_SPAWN=same-dir, or leave $dir out of RC_REPOS"
+      die "RC_SPAWN=worktree: the Remote Control entry '$entry' is a vault, and worktree mode is for repos in REPOS. Use RC_SPAWN=same-dir, or leave $dir out of RC_REPOS"
     RC_DIRS+=("$dir")
     RC_AGENTS+=("$agent")
   done
@@ -323,6 +323,48 @@ require_on_path() {
   [ ! -e "$2" ] ||
     die "$1 is not on PATH, though $3: this shell didn't load the box user's PATH. Open a session first (ssh <box user>@<box name>), then run this script in it"
   die "$1 is not on PATH – run 01-base.sh first"
+}
+
+# Prints the dir of each obsidian-sync@<dir>.service that systemd lists or
+# that is enabled (a link in a *.wants folder), once each. With --running, it
+# leaves out one that isn't enabled and that systemd lists as inactive or
+# failed: that runs nothing and doesn't start at boot, and a failed one stays
+# listed after it is disabled. When systemd's listing fails, it still prints
+# the enabled ones, then returns 1.
+obsidian_sync_unit_dirs() {
+  local listed rc=0 f
+  listed=$(systemctl --user list-units 'obsidian-sync@*.service' --all --plain --no-legend 2>/dev/null) || rc=1
+  {
+    # Each listed line is UNIT LOAD ACTIVE SUB DESCRIPTION.
+    printf '%s\n' "$listed"
+    for f in "$HOME"/.config/systemd/user/*.wants/obsidian-sync@*.service; do
+      [ ! -L "$f" ] || echo "${f##*/} enabled"
+    done
+  } | awk -v running="${1:-}" '
+    NF && !seen[$1]++ { units[++n] = $1 }
+    $2 == "enabled" || ($3 != "inactive" && $3 != "failed") { runs[$1] = 1 }
+    END {
+      for (i = 1; i <= n; i++) {
+        if (running == "--running" && !runs[units[i]]) continue
+        d = units[i]
+        sub(/^obsidian-sync@/, "", d)
+        sub(/\.service$/, "", d)
+        print d
+      }
+    }'
+  return "$rc"
+}
+
+# Sets SYNCED_DIRS to the dirs obsidian_sync_unit_dirs --running prints. A
+# listing that fails stops the script: it can't then rule out a folder that
+# git and Obsidian Sync would both write to.
+# shellcheck disable=SC2034 # The calling script reads SYNCED_DIRS.
+load_synced_dirs() {
+  local out
+  out=$(obsidian_sync_unit_dirs --running) ||
+    die "systemctl --user list-units failed, so this can't check which folders Obsidian Sync still syncs. Run this in a session as $BOX_USER (ssh $BOX_USER@<box name>)"
+  SYNCED_DIRS=()
+  [ -z "$out" ] || mapfile -t SYNCED_DIRS <<<"$out"
 }
 
 # Files in the box user's home are edited as that user, never as root: the
