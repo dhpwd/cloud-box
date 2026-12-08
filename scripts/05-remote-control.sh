@@ -34,14 +34,9 @@ fi
 
 for r in "${RC_DIRS[@]}"; do
   [ ! -d "$HOME/Workspace/$r" ] || continue
-  # 03-repos.sh clones every missing repo, and a clone into a linked vault's
-  # missing folder would start its sync on part of the notes. So this folder,
-  # if it is a vault, or any missing repo that is also a vault comes first.
-  for v in "$r" ${REPO_DIRS[@]+"${REPO_DIRS[@]}"}; do
-    if in_list "$v" ${VAULT_DIRS[@]+"${VAULT_DIRS[@]}"} && [ ! -d "$HOME/Workspace/$v" ]; then
-      die "$HOME/Workspace/$v is missing – run optional/obsidian-sync.sh, which links a new vault or, for one whose folder has gone missing, stops and names the recovery"
-    fi
-  done
+  if in_list "$r" ${VAULT_DIRS[@]+"${VAULT_DIRS[@]}"}; then
+    die "$HOME/Workspace/$r is missing – run optional/obsidian-sync.sh, which links a new vault or, for one whose folder has gone missing, stops and names the recovery"
+  fi
   die "$HOME/Workspace/$r is missing – run 03-repos.sh first"
 done
 

@@ -146,16 +146,28 @@ install_node() {
   fi
 }
 
+# True only for a folder confirmed to hold nothing. A listing that fails counts
+# as not empty, so only a missing or empty folder reaches the clone.
+is_empty_dir() {
+  local first
+  [ -d "$1" ] && first=$(find -H "$1" -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$first" ]
+}
+
 for i in "${!REPO_DIRS[@]}"; do
   dir=${REPO_DIRS[$i]}
   slug=${REPO_SLUGS[$i]}
   path="$WORKSPACE/$dir"
-  if [ -d "$path/.git" ]; then
+  # A linked worktree or a --separate-git-dir clone has a .git file. It counts
+  # as a clone only where git resolves it to a repository.
+  if [ -d "$path/.git" ] || { [ -f "$path/.git" ] && git rev-parse --resolve-git-dir "$path/.git" >/dev/null 2>&1; }; then
     echo "==> $dir exists, pulling"
     if ! git -C "$path" pull --ff-only; then
       failed+=("$dir: git pull --ff-only failed (git's message is above). The clone is left as it is")
       continue
     fi
+  elif [ -e "$path" ] && ! is_empty_dir "$path"; then
+    failed+=("$dir: ~/Workspace/$dir already holds files and isn't a git clone, so $slug can't be cloned into it. If it is a vault this box syncs, stop and unlink its sync first (README, \"Obsidian vaults\"). Then move the folder aside and run this again")
+    continue
   else
     echo "==> cloning $slug into $dir"
     if ! gh repo clone "$slug" "$path"; then
