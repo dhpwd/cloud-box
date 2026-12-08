@@ -1174,8 +1174,8 @@ expect_ob_stop --guarded "obsidian-sync.sh stops when systemd can't list the Obs
 # The link file in the box user's global git ignore: the default file, once
 # however often it runs, or the file core.excludesFile names, after a last
 # line with no newline, also when an include sets it. A git config that can't
-# be read, an ignore file that can't be written and a relative
-# core.excludesFile each stop the run.
+# be read, a relative core.excludesFile, an ignore file a git repo tracks and
+# one that can't be written each stop the run.
 ob_ignore="$T/home/.config/git/ignore"
 fresh_home
 first=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) && rc=0 || rc=$?
@@ -1227,9 +1227,22 @@ else
 fi
 rm -f "$T/home/.config/git"
 fresh_home
+mkdir -p "$T/home/dotfiles"
+printf '*.log\n' >"$T/home/dotfiles/gitignore"
+/usr/bin/git -c init.templateDir= init -q "$T/home/dotfiles"
+/usr/bin/git -C "$T/home/dotfiles" add gitignore
+printf '[core]\n\texcludesFile = ~/dotfiles/gitignore\n' >"$T/home/.gitconfig"
+if out=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) ||
+  [[ $out != *"!! $T/home/dotfiles/gitignore is tracked in a git repo, so this doesn't change it. Add the line .obsidian-sync-linked to it there and commit it, then run this again"* ]] ||
+  [ "$(cat "$T/home/dotfiles/gitignore")" != '*.log' ] || [ -e "$ob_ignore" ]; then
+  bad "obsidian-sync.sh stops on a global git ignore a git repo tracks, leaving it unchanged" "$out"
+else
+  ok "obsidian-sync.sh stops on a global git ignore a git repo tracks, leaving it unchanged"
+fi
+fresh_home
 printf '[core\n' >"$T/home/.gitconfig"
 if out=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) ||
-  [[ $out != *"!! git config --global failed, so this can't git-ignore .obsidian-sync-linked"* ]] || [ -e "$ob_ignore" ]; then
+  [[ $out != *"!! git config failed, so this can't git-ignore .obsidian-sync-linked"* ]] || [ -e "$ob_ignore" ]; then
   bad "obsidian-sync.sh stops when it can't read the global git config" "$out"
 else
   ok "obsidian-sync.sh stops when it can't read the global git config"

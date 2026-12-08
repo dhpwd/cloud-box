@@ -2,3 +2,5 @@
 **/.claude/settings.local.json
 **/.claude/worktrees/
 .DS_Store
+# The file optional/obsidian-sync.sh marks a linked vault with, which no repo should carry.
+.obsidian-sync-linked

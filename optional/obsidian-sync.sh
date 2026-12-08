@@ -74,9 +74,14 @@ git_ignore=$(git -C / config --type=path --get core.excludesFile) || rc=$?
 case $rc in
   0) [[ $git_ignore == /* ]] || die "core.excludesFile is $git_ignore, not a full path, so this can't tell which file git reads in a vault. Set it to a full path or one starting ~/, then run this again" ;;
   1) git_ignore="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore" ;;
-  *) die "git config --global failed, so this can't git-ignore $LINKED_MARK" ;;
+  *) die "git config failed, so this can't git-ignore $LINKED_MARK" ;;
 esac
 if ! grep -qxF "$LINKED_MARK" "$git_ignore" 2>/dev/null; then
+  # A file tracked in a git repo, such as a dotfiles repo's shared ignore, is
+  # changed there: an edit here would sit uncommitted in that repo.
+  if git -C "$(dirname "$git_ignore")" ls-files --error-unmatch -- "$git_ignore" >/dev/null 2>&1; then
+    die "$git_ignore is tracked in a git repo, so this doesn't change it. Add the line $LINKED_MARK to it there and commit it, then run this again"
+  fi
   sep=
   if [ -s "$git_ignore" ] && [ -n "$(tail -c1 "$git_ignore")" ]; then sep=$'\n'; fi
   if ! mkdir -p "$(dirname "$git_ignore")" || ! printf '%s%s\n' "$sep" "$LINKED_MARK" >>"$git_ignore"; then
