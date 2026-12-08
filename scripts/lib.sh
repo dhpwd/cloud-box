@@ -342,7 +342,7 @@ obsidian_sync_unit_dirs() {
     done
   } | awk -v running="${1:-}" '
     NF && !seen[$1]++ { units[++n] = $1 }
-    $2 == "enabled" || (NF > 2 && $3 != "inactive" && $3 != "failed") { runs[$1] = 1 }
+    $2 == "enabled" || ($3 != "inactive" && $3 != "failed") { runs[$1] = 1 }
     END {
       for (i = 1; i <= n; i++) {
         if (running == "--running" && !runs[units[i]]) continue
@@ -353,6 +353,18 @@ obsidian_sync_unit_dirs() {
       }
     }'
   return "$rc"
+}
+
+# Sets SYNCED_DIRS to the dirs obsidian_sync_unit_dirs --running prints. A
+# listing that fails stops the script: it can't then rule out a folder that
+# git and Obsidian Sync would both write to.
+# shellcheck disable=SC2034 # The calling script reads SYNCED_DIRS.
+load_synced_dirs() {
+  local out
+  out=$(obsidian_sync_unit_dirs --running) ||
+    die "systemctl --user list-units failed, so this can't check which folders Obsidian Sync still syncs. Run this in a session as $BOX_USER (ssh $BOX_USER@<box name>)"
+  SYNCED_DIRS=()
+  [ -z "$out" ] || mapfile -t SYNCED_DIRS <<<"$out"
 }
 
 # Files in the box user's home are edited as that user, never as root: the

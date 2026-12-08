@@ -86,17 +86,16 @@ fi
 # A folder in REPOS whose sync is still set up, such as a vault moved from
 # VAULTS without unlinking it, has git and Obsidian Sync both writing to it.
 # Ahead of the empty-VAULTS exit and of anything that links, marks or restarts.
-synced=$(obsidian_sync_unit_dirs --running) ||
-  die "systemctl --user list-units failed, so this can't check which folders Obsidian Sync still syncs. Run this in a session as $BOX_USER (ssh $BOX_USER@<box name>)"
+load_synced_dirs
 in_repos=
-while IFS= read -r dir; do
+for dir in ${SYNCED_DIRS[@]+"${SYNCED_DIRS[@]}"}; do
   in_list "$dir" ${REPO_DIRS[@]+"${REPO_DIRS[@]}"} || continue
   folder=$(printf '%q' "$WORKSPACE/$dir")
   echo "!! $dir: Obsidian Sync is still set up for $folder, which is in REPOS, so git and Obsidian Sync both write to it." >&2
   echo "   Stop its sync: systemctl --user disable --now obsidian-sync@$dir.service" >&2
   echo "   Then unlink it: ob sync-unlink --path $folder" >&2
   in_repos=1
-done <<<"$synced"
+done
 [ -z "$in_repos" ] || die "Do this for every folder named above, then run this again."
 
 if [ ${#VAULT_DIRS[@]} -eq 0 ]; then
@@ -130,17 +129,8 @@ if ! ob_is_pinned; then
   ob_is_pinned || die "ob --version doesn't print $OBSIDIAN_HEADLESS_VERSION after the install. Check npm's output above"
 fi
 
-# ob keeps a link and its sync state outside the folder, so any folder at a
-# linked vault's path syncs as that vault, and the notes missing from it are
-# deleted from the remote vault. A folder recreated there lacks LINKED_MARK, so
-# the unit starts no sync in it and, once the unit checks for it, this stops on
-# it as on a missing one. This reads local config only, so it needs no sign-in.
-# Every such vault is named in one run, because the next run starts every
-# vault's sync.
-local_links=$(ob sync-list-local --json) || die "ob sync-list-local failed (its message is above)"
-# The recovery for a linked folder that has gone missing, which this stop and
-# the down report both name: stop the sync, put the folder back or unlink it
-# (or the lines given in place of that), and what a download brings back.
+# The recovery for a linked folder gone missing, which the stop below and the
+# down report share.
 missing_recovery() { # dir, then any lines in place of the put-back line
   echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$1.service"
   if [ $# -gt 1 ]; then
@@ -150,6 +140,15 @@ missing_recovery() { # dir, then any lines in place of the put-back line
   fi
   echo "   A download brings back only what the remote vault still has. Notes a sync already deleted come back from Obsidian Sync's version history or the owner's own copy (README, \"Obsidian vaults\")."
 }
+
+# ob keeps a link and its sync state outside the folder, so any folder at a
+# linked vault's path syncs as that vault, and the notes missing from it are
+# deleted from the remote vault. A folder recreated there lacks LINKED_MARK, so
+# the unit starts no sync in it and, once the unit checks for it, this stops on
+# it as on a missing one. This reads local config only, so it needs no sign-in.
+# Every such vault is named in one run, because the next run starts every
+# vault's sync.
+local_links=$(ob sync-list-local --json) || die "ob sync-list-local failed (its message is above)"
 unsafe=
 # The dirs linked before this run whose folder is there and passes this check.
 linked_dirs=()

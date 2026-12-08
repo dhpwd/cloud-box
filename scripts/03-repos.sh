@@ -36,9 +36,7 @@ fi
 # A folder whose Obsidian Sync is still set up, such as a vault moved from
 # VAULTS to REPOS without unlinking it, would have git and the sync both
 # writing to it.
-synced=$(obsidian_sync_unit_dirs --running) ||
-  die "systemctl --user list-units failed, so this can't check which folders Obsidian Sync still syncs. Run this in a session as $BOX_USER (ssh $BOX_USER@<box name>)"
-mapfile -t SYNCED_DIRS <<<"$synced"
+load_synced_dirs
 # Lets a session's git push over HTTPS use the owner's GitHub sign-in.
 gh auth setup-git
 
@@ -163,7 +161,7 @@ for i in "${!REPO_DIRS[@]}"; do
   dir=${REPO_DIRS[$i]}
   slug=${REPO_SLUGS[$i]}
   path="$WORKSPACE/$dir"
-  if in_list "$dir" "${SYNCED_DIRS[@]}"; then
+  if in_list "$dir" ${SYNCED_DIRS[@]+"${SYNCED_DIRS[@]}"}; then
     failed+=("$dir: Obsidian Sync is still set up for ~/Workspace/$dir, so git and Obsidian Sync would both write to it, and $slug isn't pulled or cloned there. Stop its sync and unlink it: systemctl --user disable --now obsidian-sync@$dir.service, then ob sync-unlink --path ~/Workspace/$dir (README, \"Obsidian vaults\"). Then run this again")
     continue
   fi

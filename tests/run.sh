@@ -794,22 +794,18 @@ for how in running enabled; do
   done
 done
 # Units that don't stop it: one for a dir in neither list, running and
-# enabled, and app's, failed or inactive and not enabled.
-for units in "obsidian-sync@other.service:active" "obsidian-sync@app.service:failed" "obsidian-sync@app.service:inactive"; do
-  fresh_home
-  name="03-repos.sh clones app with $units listed"
-  if [ "$units" = "obsidian-sync@other.service:active" ]; then
-    mkdir -p "$T/home/.config/systemd/user/default.target.wants"
-    ln -s ../obsidian-sync@.service "$T/home/.config/systemd/user/default.target.wants/obsidian-sync@other.service"
-    name="$name and enabled"
-  fi
-  if ! out=$(run REPOS="app=org/app api=org/api" STUB_RC_UNITS="$units" bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1) ||
-    ! grep -qx "gh repo clone org/app $T/home/Workspace/app" "$LOG" || [[ $out == *"Obsidian Sync"* ]]; then
-    bad "$name" "$out"$'\n'"$(cat "$LOG")"
-  else
-    ok "$name"
-  fi
-done
+# enabled, app's failed and api's inactive, neither enabled.
+fresh_home
+mkdir -p "$T/home/.config/systemd/user/default.target.wants"
+ln -s ../obsidian-sync@.service "$T/home/.config/systemd/user/default.target.wants/obsidian-sync@other.service"
+name="03-repos.sh clones the folders in REPOS whose units are failed or inactive and not enabled, with another folder's sync running"
+if ! out=$(run REPOS="app=org/app api=org/api" STUB_RC_UNITS="obsidian-sync@other.service:active obsidian-sync@app.service:failed obsidian-sync@api.service:inactive" bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1) ||
+  ! grep -qx "gh repo clone org/app $T/home/Workspace/app" "$LOG" || ! grep -qx "gh repo clone org/api $T/home/Workspace/api" "$LOG" ||
+  [[ $out == *"Obsidian Sync"* ]]; then
+  bad "$name" "$out"$'\n'"$(cat "$LOG")"
+else
+  ok "$name"
+fi
 fresh_home
 name="03-repos.sh stops, pulling and cloning nothing, when systemd can't list the Obsidian Sync units"
 if out=$(run STUB_LIST_UNITS_FAIL=1 bash "$REPO/scripts/03-repos.sh" 2>&1) ||
@@ -1142,21 +1138,16 @@ fi
 # A folder in REPOS whose sync is still running, on a box whose unit predates
 # the link-file check, where a run that went on would mark app's folder and
 # restart its sync along with the vaults'.
-ob_repo_lines() {
-  local p
-  p=$(printf '%q' "$T/home/Workspace/app")
-  printf '%s\n' \
-    "!! app: Obsidian Sync is still set up for $p, which is in REPOS, so git and Obsidian Sync both write to it." \
-    "   Stop its sync: systemctl --user disable --now obsidian-sync@app.service" \
-    "   Then unlink it: ob sync-unlink --path $p" \
-    "!! Do this for every folder named above, then run this again."
-}
+ob_repo_stop="!! app: Obsidian Sync is still set up for $(printf '%q' "$T/home/Workspace/app"), which is in REPOS, so git and Obsidian Sync both write to it.
+   Stop its sync: systemctl --user disable --now obsidian-sync@app.service
+   Then unlink it: ob sync-unlink --path $(printf '%q' "$T/home/Workspace/app")
+!! Do this for every folder named above, then run this again."
 for vaults in "notes=Personal Notes; journal=id-journal" ""; do
   ob_fixture
   mkdir -p "$T/home/Workspace/app/.git" "$T/active"
   touch "$T/active/obsidian-sync@app.service"
   expect_ob_stop --guarded "obsidian-sync.sh stops on a folder in REPOS whose sync is running, with VAULTS ${vaults:+not }empty, naming its stop and unlink" \
-    "$(ob_repo_lines)" -- REPOS="app=org/app" VAULTS="$vaults" STUB_RC_UNITS="obsidian-sync@app.service:active"
+    "$ob_repo_stop" -- REPOS="app=org/app" VAULTS="$vaults" STUB_RC_UNITS="obsidian-sync@app.service:active"
   if [ -e "$T/home/Workspace/app/.obsidian-sync-linked" ] || grep -qE '^ob |^npm ' "$LOG"; then
     bad "obsidian-sync.sh marks no folder and runs no ob before the REPOS stop, with VAULTS ${vaults:+not }empty" "$(ls -A "$T/home/Workspace/app")"$'\n'"$(cat "$LOG")"
   elif [ "$(cat "$T/home/.config/git/ignore" 2>/dev/null)" != .obsidian-sync-linked ]; then
@@ -1165,16 +1156,15 @@ for vaults in "notes=Personal Notes; journal=id-journal" ""; do
     ok "obsidian-sync.sh marks no folder, runs no ob and still git-ignores the link file before the REPOS stop, with VAULTS ${vaults:+not }empty"
   fi
 done
-for state in failed inactive; do
-  ob_fixture
-  mkdir -p "$T/home/Workspace/app/.git"
-  out=$(obsync REPOS="app=org/app" STUB_RC_UNITS="obsidian-sync@app.service:$state") && rc=0 || rc=$?
-  if [ "$rc" -ne 0 ] || [[ $out == *"which is in REPOS"* ]] || ! restarted_each_vault; then
-    bad "obsidian-sync.sh doesn't stop on a folder in REPOS whose unit is $state and not enabled" "exit $rc"$'\n'"$out"
-  else
-    ok "obsidian-sync.sh doesn't stop on a folder in REPOS whose unit is $state and not enabled"
-  fi
-done
+ob_fixture
+mkdir -p "$T/home/Workspace/app/.git" "$T/home/Workspace/api/.git"
+out=$(obsync REPOS="app=org/app api=org/api" STUB_RC_UNITS="obsidian-sync@app.service:failed obsidian-sync@api.service:inactive") && rc=0 || rc=$?
+name="obsidian-sync.sh doesn't stop on the folders in REPOS whose units are failed or inactive and not enabled"
+if [ "$rc" -ne 0 ] || [[ $out == *"which is in REPOS"* ]] || ! restarted_each_vault; then
+  bad "$name" "exit $rc"$'\n'"$out"
+else
+  ok "$name"
+fi
 ob_fixture
 expect_ob_stop --guarded "obsidian-sync.sh stops when systemd can't list the Obsidian Sync units" \
   "!! systemctl --user list-units failed, so this can't check which folders Obsidian Sync still syncs. Run this in a session as agent (ssh agent@<box name>)" \
@@ -1576,9 +1566,10 @@ ob_stray_stays_down() {
   touch "$T/stays-down/obsidian-sync@side.service"
 }
 ob_stray_retry="   side isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status obsidian-sync@side.service"
-ob_stray_down() { # name, journal, expected text, then what ends the output after it (default: the retry line)
-  local out st tail=${4-$'\n'"$ob_stray_retry"}
-  out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="$2") && st=0 || st=$?
+# Leaves the run's output in out.
+ob_stray_down() { # name, journal, expected text, what ends the output after it (default: the retry line), then any more overrides
+  local st tail=${4-$'\n'"$ob_stray_retry"}
+  out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="$2" "${@:5}") && st=0 || st=$?
   if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'* || $out != *"$3$tail" ]]; then
     bad "$1" "exit $st"$'\n'"$out"
   elif [[ $3 != *"run this again"* && $out == *"run this again"* ]]; then
@@ -1638,18 +1629,18 @@ ob_stray_down "obsidian-sync.sh names a skipped start of a restarted sync not in
      ob sync-setup --vault \"id-side\" --path $T/home/Workspace/side --device-name \"Cloud box\"" ""
 ob_stray_stays_down
 printf '%s' "$T/home/Workspace/side" >"$T/ob/links/id-side"
-out=$(obsync "$RM_SLEEP" STUB_SLEEP_RM=side STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="obsidian-sync@side.service: Skipped due to 'exec-condition'.") && st=0 || st=$?
-want="!! side: not active
-   Its start was skipped: $T/home/Workspace/side is missing. A sync that starts on an empty or part-filled folder there deletes the missing notes and attachments from Obsidian on every device.
-   First stop its sync: systemctl --user disable --now obsidian-sync@side.service
+ob_stray_down "obsidian-sync.sh names the put-back and the relink, and no retry line, for a restarted sync not in VAULTS whose folder went missing during the wait" \
+  "obsidian-sync@side.service: Skipped due to 'exec-condition'." \
+  "   Its start was skipped: $T/home/Workspace/side is missing. A sync that starts on an empty or part-filled folder there deletes the missing notes and attachments from Obsidian on every device.
+$(ob_missing_lines side | sed -n 2p)
    Then put the whole folder back, every note and attachment, and start it again: systemctl --user enable --now obsidian-sync@side.service
    Or relink it in the owner's own box-user session, which downloads the notes into a new folder, then mark it and start it (the box skill's \"A new Obsidian vault\", steps 2 and 3):
      ob sync-unlink --path $T/home/Workspace/side
      ob sync-setup --vault \"id-side\" --path $T/home/Workspace/side --device-name \"Cloud box\"
-$(ob_missing_lines side | tail -n 1)"
-name="obsidian-sync.sh names the put-back and the relink, and no touch or retry line, for a restarted sync not in VAULTS whose folder went missing during the wait"
-if [ "$st" -ne 1 ] || [ -e "$T/home/Workspace/side" ] || [[ $out != *"$want" || $out == *"touch "* ]]; then
-  bad "$name" "exit $st"$'\n'"$out"
+$(ob_missing_lines side | tail -n 1)" "" "$RM_SLEEP" STUB_SLEEP_RM=side
+name="obsidian-sync.sh leaves the missing folder of a sync not in VAULTS missing, and names no touch for it"
+if [ -e "$T/home/Workspace/side" ] || [[ $out == *"touch "* ]]; then
+  bad "$name" "$out"
 else
   ok "$name"
 fi
