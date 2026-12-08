@@ -6,13 +6,16 @@
 # `ob sync-setup` asks there for an end-to-end encrypted vault's password, which
 # only the owner types. Safe to run again: it restarts only what changed.
 #
-# It installs the client and checks the owner's Obsidian sign-in, stopping for
-# `ob login` without one. It never passes a password, email or 2FA code to `ob`,
-# and never reads `ob`'s stored sign-in or a vault's stored key.
+# It installs the client, then stops on a vault whose folder is missing while
+# it is still linked, naming the recovery for each: a sync on an empty or
+# part-filled folder there deletes the missing notes on every device. Then it
+# checks the owner's Obsidian sign-in, stopping for `ob login` without one. It
+# never passes a password, email or 2FA code to `ob`, and never reads `ob`'s
+# stored sign-in or a vault's stored key.
 #
 # A vault dir also in REPOS is one folder synced both ways: 03-repos.sh clones
 # it first, and Obsidian Sync leaves .git alone (it skips names starting with a
-# dot, except .obsidian).
+# dot).
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/../scripts/lib.sh"
@@ -70,14 +73,6 @@ fi
 [ "$(loginctl show-user "$BOX_USER" --property=Linger --value 2>/dev/null)" = yes ] ||
   die "lingering is off for $BOX_USER, so the syncs would stop at logout. Run 01-base.sh as root, which turns it on."
 
-# Sync would fill the folder first, and a clone into a folder that isn't empty
-# fails.
-for dir in "${VAULT_DIRS[@]}"; do
-  if in_list "$dir" ${REPO_DIRS[@]+"${REPO_DIRS[@]}"} && [ ! -d "$WORKSPACE/$dir/.git" ]; then
-    die "$dir is in REPOS and VAULTS, and $WORKSPACE/$dir isn't cloned yet. Run 03-repos.sh first, then this again."
-  fi
-done
-
 ob_is_pinned() { [ "$(ob --version 2>/dev/null || true)" = "$OBSIDIAN_HEADLESS_VERSION" ]; }
 if ! ob_is_pinned; then
   require_on_path npm "$HOME/.nvm/nvm.sh" "nvm is installed in ~/.nvm"
@@ -88,6 +83,34 @@ if ! ob_is_pinned; then
   hash -r
   ob_is_pinned || die "ob --version doesn't print $OBSIDIAN_HEADLESS_VERSION after the install. Check npm's output above"
 fi
+
+# ob keeps a link and its sync state outside the folder, so a linked folder
+# that has gone missing still syncs as its vault once any folder is there
+# again, and the notes missing from it are deleted from the remote vault. This
+# reads local config only, so it needs no sign-in. Every such vault is named in
+# one run, because the next run starts every vault's sync.
+local_links=$(ob sync-list-local --json) || die "ob sync-list-local failed (its message is above)"
+missing=
+for dir in "${VAULT_DIRS[@]}"; do
+  folder="$WORKSPACE/$dir"
+  [ ! -d "$folder" ] || continue
+  is_linked=$(jq --arg p "$folder" 'any(.vaults[]; .path == $p)' <<<"$local_links")
+  [ "$is_linked" = true ] || continue
+  echo "!! $dir: $folder is missing, but it is still linked to an Obsidian Sync vault. A sync that starts on an empty or part-filled folder there deletes the missing notes and attachments from Obsidian on every device." >&2
+  echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$dir.service" >&2
+  echo "   Then put the whole folder back, every note and attachment, or unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$folder")" >&2
+  echo "   A download brings back only what the remote vault still has. Notes a sync already deleted come back from Obsidian Sync's version history or the owner's own copy (README, \"Obsidian vaults\")." >&2
+  missing=1
+done
+[ -z "$missing" ] || die "Do this for every vault named above, then run this again."
+
+# Sync would fill the folder first, and a clone into a folder that isn't empty
+# fails.
+for dir in "${VAULT_DIRS[@]}"; do
+  if in_list "$dir" ${REPO_DIRS[@]+"${REPO_DIRS[@]}"} && [ ! -d "$WORKSPACE/$dir/.git" ]; then
+    die "$dir is in REPOS and VAULTS, and $WORKSPACE/$dir isn't cloned yet. Run 03-repos.sh first, then this again."
+  fi
+done
 
 login_step="Owner's step: run ob login in a box-user session on their own laptop (ssh $BOX_USER@<box name>),
    with the screen share paused, and type the Obsidian email, password and any 2FA code it asks for.
@@ -166,7 +189,6 @@ merge_warning() { # the folder to free, which holds another vault's notes
     fi
   done
 }
-local_links=$(ob sync-list-local --json) || die "ob sync-list-local failed (its message is above)"
 # Before the link checks, which would otherwise send the owner to unlink a
 # folder that is only one of two entries for the same vault.
 for i in "${!VAULT_DIRS[@]}"; do
@@ -226,7 +248,10 @@ mkdir -p "$UNITS"
 # file could also export OBSIDIAN_AUTH_TOKEN, so the unit clears it and uses
 # the stored sign-in this script checked. WorkingDirectory stops a start in a
 # missing folder: ob would recreate it, read it as every note deleted, and
-# delete them from the remote vault.
+# delete them from the remote vault. Exit 200 is systemd's own status for a
+# failed chdir, so a unit whose folder is missing stays failed until it is
+# started again, by hand or at the next boot, and a folder recreated before
+# then doesn't start a sync on part of it.
 unit_text=$(
   cat <<'UNIT'
 [Unit]
@@ -239,6 +264,7 @@ Type=simple
 WorkingDirectory=%h/Workspace/%i
 ExecStart=/bin/bash -lc 'unset OBSIDIAN_AUTH_TOKEN; exec ob sync --continuous --path %h/Workspace/%i'
 Restart=always
+RestartPreventExitStatus=200
 RestartSec=30
 
 [Install]
@@ -395,8 +421,13 @@ done
 [ "$down" -eq 0 ] || exit 1
 
 echo
-echo "Obsidian Sync carries no file or folder whose name starts with a dot, except"
-echo ".obsidian. Copy each vault's .claude folder once, from the owner's laptop (README, step 5):"
+echo "Obsidian Sync carries no file or folder whose name starts with a dot, so a vault's"
+echo ".obsidian settings stay where they are unless ob sync-config turns them on."
+echo "Copy each vault's .claude folder once, from the owner's laptop (README, step 5)."
+echo "scp -r follows symlinks and copies hard-linked files, so first run this there,"
+echo "and copy the folder only if it prints nothing:"
+echo '  find <vault on the laptop>/.claude \( -type l -o -type f -links +1 \)'
+echo "Then:"
 for dir in "${VAULT_DIRS[@]}"; do
   echo "  scp -r <vault on the laptop>/.claude $BOX_USER@<box name>:Workspace/$dir/"
 done

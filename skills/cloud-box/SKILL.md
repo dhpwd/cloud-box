@@ -115,5 +115,5 @@ If the server can't be reached at all, the owner signs in as root in the provide
 - Stop or disable a `claude-rc@` server unless the owner asks to remove that folder: they lose the way in to it from the Claude apps
 - Run `ob logout` or `ob sync-unlink`: either stops a vault syncing until the owner signs in again
 - Copy a whole vault folder into place: Obsidian Sync carries the notes, and a copy over a synced folder can overwrite newer ones
-- Move, rename or delete a vault's folder under `~/Workspace`: a sync that starts on a missing or emptied folder deletes the notes from the remote vault, the owner's phone and their laptop
+- Move, rename or delete a vault's folder under `~/Workspace`, or recreate one that has gone missing, even by writing a note there: a sync that starts on an emptied or part-filled folder deletes the notes missing from it from the remote vault, the owner's phone and their laptop. Tell the owner about a missing one: their run of `optional/obsidian-sync.sh` names the recovery
 - Pass `--password` to `ob sync-setup`: an end-to-end encrypted vault's password is typed by the owner only, in their own box-user session
