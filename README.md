@@ -327,7 +327,7 @@ The pull lists the files it changed. Run again, in the order of the build's step
 
 Never run `02-tailscale-lockdown.sh` or `06-handover.sh` again on a built box. A change to either that built boxes need comes with a notice at the top of this README.
 
-If the line refuses or the pull fails (on a box built from a particular revision it has no branch to pull), make a fresh clone: move `/opt/cloud-box` aside, clone it again as in step 1, copy the old `box.env` across and read the copy through. A clone lists nothing, so list the changes with `git -C /opt/cloud-box diff --stat <old commit> HEAD`, where the old commit is what `git -C <old checkout> rev-parse HEAD` prints, then go on as above. If git refuses the old checkout because another account owns it, treat every script the box uses, except the two above, as listed.
+If the line refuses or the pull fails (on a box built from a particular revision it has no branch to pull), make a fresh clone: move `/opt/cloud-box` aside, clone it again as in step 1, and write its `box.env` as step 1 does, typing in each value from the old one rather than copying the file. After a failed pull, list the changes with `git -C /opt/cloud-box diff --stat <old commit> HEAD`, where the old commit is what `git -C <old checkout> rev-parse HEAD` prints, then go on as above. After a refusal, or if that diff fails, treat every script the box uses, except the two above, as listed.
 
 ## If a setup is interrupted
 
