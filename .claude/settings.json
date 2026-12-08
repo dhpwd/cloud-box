@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(shellcheck:*)",
+      "Bash(tests/run.sh)",
+      "Bash(bash tests/run.sh)"
+    ]
+  }
+}
