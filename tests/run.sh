@@ -726,11 +726,22 @@ mkdir -p "$T/home/Workspace/notes"
 out=$(run REPOS="app=org/app" VAULTS="notes=Notes; journal=Journal" bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
 mkdir -p "$T/home/Workspace/app"
 out2=$(run REPOS="app=org/app" VAULTS="notes=Notes; journal=Journal" bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+rc_vault_step="is missing – run optional/obsidian-sync.sh, which links a new vault or, for one whose folder has gone missing, stops and names the recovery"
 if [[ $out != *"Workspace/app is missing – run 03-repos.sh first"* ]] ||
-  [[ $out2 != *"Workspace/journal is missing – run optional/obsidian-sync.sh first"* ]]; then
+  [[ $out2 != *"Workspace/journal $rc_vault_step"* ]]; then
   bad "05-remote-control.sh names the step that makes a missing repo or vault folder" "$out"$'\n'"$out2"
 else
   ok "05-remote-control.sh names the step that makes a missing repo or vault folder"
+fi
+# A clone into a linked vault's missing folder would start its sync on part of
+# the notes.
+fresh_home
+mkdir -p "$T/home/Workspace/app"
+out=$(run REPOS="app=org/app notes=org/notes" VAULTS="notes=Notes" bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+if [[ $out != *"Workspace/notes $rc_vault_step"* || $out == *"03-repos.sh"* ]]; then
+  bad "05-remote-control.sh sends a missing folder in both REPOS and VAULTS to the vault step, not 03-repos.sh" "$out"
+else
+  ok "05-remote-control.sh sends a missing folder in both REPOS and VAULTS to the vault step, not 03-repos.sh"
 fi
 # Its server already running as wanted, so the script doesn't wait for a start.
 fresh_home
@@ -833,6 +844,7 @@ expect_ob_stop "obsidian-sync.sh stops on two dirs that resolve to one vault" \
 # The later entry's folder holds the link, so the link checks alone would send
 # the owner to free it.
 ob_fixture
+mkdir -p "$T/home/Workspace/again"
 printf '%s' "$T/home/Workspace/again" >"$T/ob/links/id-notes"
 expect_ob_stop "obsidian-sync.sh names two entries for one vault before any link the second one holds" \
   "VAULTS entries notes and again both name the remote vault Personal Notes (id-notes)" \
@@ -840,7 +852,54 @@ expect_ob_stop "obsidian-sync.sh names two entries for one vault before any link
 ob_fixture
 expect_ob_stop "obsidian-sync.sh refuses a vault that is also a repo before 03-repos.sh has cloned it" \
   "notes is in REPOS and VAULTS, and $T/home/Workspace/notes isn't cloned yet. Run 03-repos.sh first" -- REPOS="notes=org/notes"
+
+# A linked vault whose folder is missing: the lines the stop prints for <dir>,
+# then the stop itself.
+ob_missing_lines() {
+  local p="$T/home/Workspace/$1"
+  printf '%s\n' \
+    "!! $1: $p is missing, but it is still linked to an Obsidian Sync vault. A sync that starts on an empty or part-filled folder there deletes the missing notes and attachments from Obsidian on every device." \
+    "   First stop its sync: systemctl --user disable --now obsidian-sync@$1.service" \
+    "   Then put the whole folder back, every note and attachment, or unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $p" \
+    "   A download brings back only what the remote vault still has. Notes a sync already deleted come back from Obsidian Sync's version history or the owner's own copy (README, \"Obsidian vaults\")."
+}
+ob_missing_stop="!! Do this for every vault named above, then run this again."
 ob_fixture
+mkdir -p "$T/home/Workspace/journal"
+printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
+printf '%s' "$T/home/Workspace/journal" >"$T/ob/links/id-journal"
+name="obsidian-sync.sh stops on a linked vault whose folder is missing, naming its unit's stop and then the recovery"
+if out=$(obsync); then
+  bad "$name: exited 0" "$out"
+elif [ "$out" != "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" ]; then
+  bad "$name" "$out"
+elif grep -qE '^ob sync-(list-remote|setup)|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG" ||
+  [ -e "$OB_UNIT" ] || [ -e "$T/home/Workspace/notes" ]; then
+  bad "$name: checked the sign-in, linked, wrote a unit, started a sync or made the folder first" "$out"$'\n'"$(cat "$LOG")"
+else
+  ok "$name"
+fi
+ob_fixture
+printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
+printf '%s' "$T/home/Workspace/journal" >"$T/ob/links/id-journal"
+expect_ob_stop "obsidian-sync.sh names every linked vault whose folder is missing in one run" \
+  "$(ob_missing_lines notes)"$'\n'"$(ob_missing_lines journal)"$'\n'"$ob_missing_stop" --
+ob_fixture
+printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-team"
+expect_ob_stop "obsidian-sync.sh stops on a missing folder linked to another vault than VAULTS names" \
+  "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" --
+ob_fixture
+rm "$T/home/.config/obsidian-headless/auth_token"
+printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
+expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder before it checks the sign-in" \
+  "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" --
+# Not linked, the same folder gets the clone-first stop above.
+ob_fixture
+printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
+expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder that is also a repo, rather than sending the owner to clone into it" \
+  "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" -- REPOS="notes=org/notes"
+ob_fixture
+mkdir -p "$T/home/Workspace/notes"
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-team"
 expect_ob_stop "obsidian-sync.sh stops on a dir linked to another vault, naming the unlink and the merge it would make" \
   "$T/home/Workspace/notes is linked to the remote vault Team (id-team), not Personal Notes (id-notes)" \
@@ -854,6 +913,7 @@ expect_ob_stop "obsidian-sync.sh stops on a vault linked to another folder, nami
   "systemctl --user disable --now obsidian-sync@elsewhere.service" "ob sync-unlink --path $T/home/Workspace/elsewhere" --
 # The folder to free is the one another entry wants for another vault.
 ob_fixture
+mkdir -p "$T/home/Workspace/notes"
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
 expect_ob_stop "obsidian-sync.sh warns that a folder it says to free will merge into the vault VAULTS now names for it" \
   "The remote vault Personal Notes (id-notes) is already linked to $T/home/Workspace/notes" \
@@ -897,14 +957,16 @@ elif [ "$setups" != "ob sync-setup --vault id-notes --path $T/home/Workspace/not
   bad "obsidian-sync.sh first run links each vault once, by its resolved ID" "$setups"
 elif [ ! -f "$OB_UNIT" ] || ! grep -qxF "ExecStart=/bin/bash -lc 'unset OBSIDIAN_AUTH_TOKEN; exec ob sync --continuous --path %h/Workspace/%i'" "$OB_UNIT"; then
   bad "obsidian-sync.sh first run writes the unit" "$(cat "$OB_UNIT" 2>&1)"
-elif ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT"; then
-  bad "obsidian-sync.sh first run's unit starts only in a folder that exists" "$(cat "$OB_UNIT")"
+elif ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qxF 'RestartPreventExitStatus=200' "$OB_UNIT"; then
+  bad "obsidian-sync.sh first run's unit starts only in a folder that exists, and stays down without one" "$(cat "$OB_UNIT")"
 elif ! restarted_each_vault; then
   bad "obsidian-sync.sh first run starts each unit" "$(cat "$LOG")"
 elif [[ $first != *"notes ($T/home/Workspace/notes): Personal Notes, active"* || $first != *"journal ($T/home/Workspace/journal): Journal, active"* ]]; then
   bad "obsidian-sync.sh first run ends naming each vault active" "$first"
-elif [[ $first != *"scp -r <vault on the laptop>/.claude agent@<box name>:Workspace/notes/"* ]]; then
-  bad "obsidian-sync.sh first run ends with the .claude copy line" "$first"
+elif [[ $first != *'  find <vault on the laptop>/.claude \( -type l -o -type f -links +1 \)'*"scp -r <vault on the laptop>/.claude agent@<box name>:Workspace/notes/"* ]]; then
+  bad "obsidian-sync.sh first run ends with the link check, then the .claude copy line" "$first"
+elif [[ $first != *"so a vault's"$'\n'".obsidian settings stay where they are unless ob sync-config turns them on."* || $first == *except* ]]; then
+  bad "obsidian-sync.sh first run says a vault's .obsidian settings don't sync" "$first"
 elif ! leaks "$first"; then
   bad "obsidian-sync.sh first run prints no sign-in token or password" "$first"
 else
@@ -993,30 +1055,20 @@ else
   bad "obsidian-sync.sh names a running unit for a vault no longer in VAULTS, and restarts it after a unit-file change" "$fixed"$'\n'"$(cat "$LOG")"
 fi
 
-# A box built before the unit named a working directory.
-: >"$LOG"
-sed -i '/^WorkingDirectory=/d' "$OB_UNIT"
-upgraded=$(obsync REPOS="notes=org/notes") && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] || ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qx 'systemctl --user daemon-reload' "$LOG" ||
-  grep -q '^ob sync-setup' "$LOG" || ! restarted_each_vault; then
-  bad "obsidian-sync.sh gives an older box's unit its working directory and restarts every sync" "$upgraded"$'\n'"$(cat "$LOG")"
-else
-  ok "obsidian-sync.sh gives an older box's unit its working directory and restarts every sync"
-fi
-
-# A linked vault whose folder is missing, with the lines systemd logs for it.
-ob_fixture
-mkdir -p "$T/home/Workspace/journal"
-printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
-printf '%s' "$T/home/Workspace/journal" >"$T/ob/links/id-journal"
-if out=$(obsync STUB_JOURNAL=$'obsidian-sync@notes.service: Changing to the requested working directory failed: No such file or directory\nobsidian-sync@notes.service: Failed at step CHDIR spawning /bin/bash: No such file or directory'); then
-  bad "obsidian-sync.sh reports a vault whose folder is missing as down: exited 0" "$out"
-elif [[ $out != *"!! notes: not active"* || $out != *"Changing to the requested working directory failed: No such file or directory"* ||
-  $out == *"signed out"* || $out != *"journal ($T/home/Workspace/journal): Journal, active"* ]] || [ -e "$T/home/Workspace/notes" ]; then
-  bad "obsidian-sync.sh reports a vault whose folder is missing as down, with systemd's cause, and the rest as active" "$out"
-else
-  ok "obsidian-sync.sh reports a vault whose folder is missing as down, with systemd's cause, and the rest as active"
-fi
+# Boxes built before the unit kept a sync whose folder is missing down, and
+# before it named a working directory.
+for older in RestartPreventExitStatus 'WorkingDirectory RestartPreventExitStatus'; do
+  : >"$LOG"
+  for line in $older; do sed -i "/^$line=/d" "$OB_UNIT"; done
+  upgraded=$(obsync REPOS="notes=org/notes") && rc=0 || rc=$?
+  name="obsidian-sync.sh rewrites an older box's unit without ${older// / or } and restarts every sync"
+  if [ "$rc" -ne 0 ] || ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qxF 'RestartPreventExitStatus=200' "$OB_UNIT" ||
+    ! grep -qx 'systemctl --user daemon-reload' "$LOG" || grep -q '^ob sync-setup' "$LOG" || ! restarted_each_vault; then
+    bad "$name" "$upgraded"$'\n'"$(cat "$LOG")"
+  else
+    ok "$name"
+  fi
+done
 
 # A unit that is down after the wait: ob puts the subscription and a deleted
 # vault behind its sign-in error, so each is named by its own cause.
