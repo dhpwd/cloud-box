@@ -78,9 +78,11 @@ case $rc in
 esac
 if ! grep -qxF "$LINKED_MARK" "$git_ignore" 2>/dev/null; then
   # A file tracked in a git repo, such as a dotfiles repo's shared ignore, is
-  # changed there: an edit here would sit uncommitted in that repo.
-  if git -C "$(dirname "$git_ignore")" ls-files --error-unmatch -- "$git_ignore" >/dev/null 2>&1; then
-    die "$git_ignore is tracked in a git repo, so this doesn't change it. Add the line $LINKED_MARK to it there and commit it, then run this again"
+  # changed there: an edit here would sit uncommitted in that repo. A link is
+  # checked at its target, the file an append writes.
+  real=$(realpath -e -- "$git_ignore" 2>/dev/null) || real=$git_ignore
+  if git -C "$(dirname "$real")" ls-files --error-unmatch -- "$real" >/dev/null 2>&1; then
+    die "$real is tracked in a git repo, so this doesn't change it. Add the line $LINKED_MARK to it there and commit it, then run this again"
   fi
   sep=
   if [ -s "$git_ignore" ] && [ -n "$(tail -c1 "$git_ignore")" ]; then sep=$'\n'; fi

@@ -159,7 +159,7 @@ stub loginctl 'echo "${STUB_LINGER:-yes}"'
 # link file. A unit reports it became active at STUB_STARTED_AT, or now, and
 # its own name as its main PID. Reading the start time of the unit named in
 # STUB_SHOW_FAILS fails with status 4. Listing units fails with
-# STUB_LIST_UNITS_FAIL set.
+# STUB_LIST_UNITS_FAIL set, and lists only those matching the pattern given.
 stub systemctl 'u=${!#}
 case " $* " in
   *" is-active "*) [ -z "${STUB_DOWN:-}" ] && { [ "${STUB_ACTIVE:-no}" = yes ] || [ -e "$STUB_DIR/active/$u" ]; } ;;
@@ -175,7 +175,10 @@ case " $* " in
   *" show "*) echo "$u" ;;
   *list-units*)
     [ -z "${STUB_LIST_UNITS_FAIL:-}" ] || exit 1
+    pat="*"
+    for a in "$@"; do case $a in *@*) pat=$a ;; esac; done
     for e in ${STUB_RC_UNITS:-}; do
+      case ${e%%:*} in $pat) ;; *) continue ;; esac
       case " $* " in *" --all "*) ;; *) [ "${e#*:}" = active ] || continue ;; esac
       echo "${e%%:*} loaded ${e#*:}"
     done ;;
@@ -245,7 +248,7 @@ OTHER_BLOB=$(awk '{ print $2 }' <<<"$OTHERKEY")
 # Runs a script with nothing from this shell's environment but what is listed,
 # plus any NAME=value arguments given before the script.
 run() {
-  env -i HOME="$T/home" TMPDIR="$T/tmp" LANG=C.UTF-8 PATH="$STUBS:/usr/bin:/bin:/usr/sbin:/sbin" \
+  env -i HOME="$T/home" TMPDIR="$T/tmp" LANG=C.UTF-8 PATH="$STUBS:/usr/bin:/bin:/usr/sbin:/sbin" GIT_CONFIG_NOSYSTEM=1 \
     STUB_LOG="$LOG" STUB_DIR="$T" STUB_REPO="$REPO" BOX_ENV_FILE="$T/no-box.env" \
     CLOUD_BOX_STATE_DIR="$T/state" CLOUD_BOX_RUN_DIR="$T/run" \
     SSHD_CONFIG="$T/sshd/sshd_config" SSHD_CONFIG_D="$T/sshd/d" \
@@ -1167,6 +1170,14 @@ else
   ok "$name"
 fi
 ob_fixture
+out=$(obsync STUB_RC_UNITS="obsidian-sync@side.timer:active") && rc=0 || rc=$?
+name="obsidian-sync.sh names no unit for a folder but a service, leaving out a timer named like one"
+if [ "$rc" -ne 0 ] || [[ $out == *"side.timer"* ]]; then
+  bad "$name" "exit $rc"$'\n'"$out"
+else
+  ok "$name"
+fi
+ob_fixture
 expect_ob_stop --guarded "obsidian-sync.sh stops when systemd can't list the Obsidian Sync units" \
   "!! systemctl --user list-units failed, so this can't check which folders Obsidian Sync still syncs. Run this in a session as agent (ssh agent@<box name>)" \
   -- STUB_LIST_UNITS_FAIL=1
@@ -1229,15 +1240,24 @@ rm -f "$T/home/.config/git"
 fresh_home
 mkdir -p "$T/home/dotfiles"
 printf '*.log\n' >"$T/home/dotfiles/gitignore"
-/usr/bin/git -c init.templateDir= init -q "$T/home/dotfiles"
-/usr/bin/git -C "$T/home/dotfiles" add gitignore
+run git init -q "$T/home/dotfiles" >/dev/null 2>&1
+run git -C "$T/home/dotfiles" add gitignore >/dev/null 2>&1
+tracked="!! $(realpath "$T/home/dotfiles/gitignore") is tracked in a git repo, so this doesn't change it. Add the line .obsidian-sync-linked to it there and commit it, then run this again"
 printf '[core]\n\texcludesFile = ~/dotfiles/gitignore\n' >"$T/home/.gitconfig"
-if out=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) ||
-  [[ $out != *"!! $T/home/dotfiles/gitignore is tracked in a git repo, so this doesn't change it. Add the line .obsidian-sync-linked to it there and commit it, then run this again"* ]] ||
+if out=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) || [[ $out != *"$tracked"* ]] ||
   [ "$(cat "$T/home/dotfiles/gitignore")" != '*.log' ] || [ -e "$ob_ignore" ]; then
   bad "obsidian-sync.sh stops on a global git ignore a git repo tracks, leaving it unchanged" "$out"
 else
   ok "obsidian-sync.sh stops on a global git ignore a git repo tracks, leaving it unchanged"
+fi
+rm "$T/home/.gitconfig"
+mkdir -p "$T/home/.config/git"
+ln -s ../../dotfiles/gitignore "$ob_ignore"
+if out=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) || [[ $out != *"$tracked"* ]] ||
+  [ "$(cat "$T/home/dotfiles/gitignore")" != '*.log' ]; then
+  bad "obsidian-sync.sh stops on a default git ignore linked to a file a git repo tracks, leaving it unchanged" "$out"
+else
+  ok "obsidian-sync.sh stops on a default git ignore linked to a file a git repo tracks, leaving it unchanged"
 fi
 fresh_home
 printf '[core\n' >"$T/home/.gitconfig"
