@@ -333,7 +333,7 @@ require_on_path() {
 # the enabled ones, then returns 1.
 obsidian_sync_unit_dirs() {
   local listed rc=0 f
-  listed=$(systemctl --user list-units 'obsidian-sync@*' --all --plain --no-legend 2>/dev/null) || rc=1
+  listed=$(systemctl --user list-units 'obsidian-sync@*.service' --all --plain --no-legend 2>/dev/null) || rc=1
   {
     # Each listed line is UNIT LOAD ACTIVE SUB DESCRIPTION.
     printf '%s\n' "$listed"

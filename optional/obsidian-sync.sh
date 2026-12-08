@@ -66,11 +66,13 @@ note_stray_units() {
 # Every run, ahead of the stops below, so a vault git-inited after it was
 # linked is covered too: a clone that carries LINKED_MARK lets a sync start on
 # a folder that lacks notes. git reads the file core.excludesFile names, else
-# this default.
+# this default. Read from /, so no repo's own config counts: --global would
+# miss a value set through include.path, in $XDG_CONFIG_HOME/git/config beside
+# ~/.gitconfig or in the system config, all of which git reads.
 rc=0
-git_ignore=$(git config --global --type=path --get core.excludesFile) || rc=$?
+git_ignore=$(git -C / config --type=path --get core.excludesFile) || rc=$?
 case $rc in
-  0) ;;
+  0) [[ $git_ignore == /* ]] || die "core.excludesFile is $git_ignore, not a full path, so this can't tell which file git reads in a vault. Set it to a full path or one starting ~/, then run this again" ;;
   1) git_ignore="${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore" ;;
   *) die "git config --global failed, so this can't git-ignore $LINKED_MARK" ;;
 esac
@@ -129,10 +131,14 @@ if ! ob_is_pinned; then
   ob_is_pinned || die "ob --version doesn't print $OBSIDIAN_HEADLESS_VERSION after the install. Check npm's output above"
 fi
 
+# The first line of the recovery for a linked folder that can't be synced.
+first_stop() { # dir
+  echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$1.service"
+}
 # The recovery for a linked folder gone missing, which the stop below and the
 # down report share.
 missing_recovery() { # dir, then any lines in place of the put-back line
-  echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$1.service"
+  first_stop "$1"
   if [ $# -gt 1 ]; then
     printf '%s\n' "${@:2}"
   else
@@ -161,7 +167,7 @@ for dir in "${VAULT_DIRS[@]}"; do
     missing_recovery "$dir" >&2
   elif [ -n "$guarded" ] && [ ! -e "$folder/$LINKED_MARK" ]; then
     echo "!! $dir: $folder is linked to an Obsidian Sync vault, but it has no $LINKED_MARK, the file this script writes when it links a folder. It may be a folder recreated in the vault's place, and a sync that starts on part of the notes deletes the rest from Obsidian on every device." >&2
-    echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$dir.service" >&2
+    first_stop "$dir" >&2
     echo "   If every note and attachment is in it, mark it: touch $(printf '%q' "$folder")/$LINKED_MARK" >&2
     echo "   Otherwise move it aside and unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$folder")" >&2
   else
@@ -349,8 +355,10 @@ if [ "$(cat "$UNIT_FILE" 2>/dev/null)" != "$unit_text" ]; then
   # a folder recreated since.
   if [ -z "$guarded" ]; then
     marking=(${linked_dirs[@]+"${linked_dirs[@]}"})
+    # A folder in REPOS gets past the REPOS stop only with its sync stopped,
+    # and holds a clone: marked, it would sync if the unit started again.
     for dir in ${STRAY_DIRS[@]+"${STRAY_DIRS[@]}"}; do
-      if stray_folder "$dir"; then marking+=("$dir"); fi
+      if stray_folder "$dir" && ! in_list "$dir" ${REPO_DIRS[@]+"${REPO_DIRS[@]}"}; then marking+=("$dir"); fi
     done
     for dir in ${marking[@]+"${marking[@]}"}; do
       [ ! -e "$WORKSPACE/$dir/$LINKED_MARK" ] || continue

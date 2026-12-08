@@ -1159,8 +1159,9 @@ done
 ob_fixture
 mkdir -p "$T/home/Workspace/app/.git" "$T/home/Workspace/api/.git"
 out=$(obsync REPOS="app=org/app api=org/api" STUB_RC_UNITS="obsidian-sync@app.service:failed obsidian-sync@api.service:inactive") && rc=0 || rc=$?
-name="obsidian-sync.sh doesn't stop on the folders in REPOS whose units are failed or inactive and not enabled"
-if [ "$rc" -ne 0 ] || [[ $out == *"which is in REPOS"* ]] || ! restarted_each_vault; then
+name="obsidian-sync.sh doesn't stop on the folders in REPOS whose units are failed or inactive and not enabled, and marks neither"
+if [ "$rc" -ne 0 ] || [[ $out == *"which is in REPOS"* ]] || ! restarted_each_vault ||
+  [ -e "$T/home/Workspace/app/.obsidian-sync-linked" ] || [ -e "$T/home/Workspace/api/.obsidian-sync-linked" ]; then
   bad "$name" "exit $rc"$'\n'"$out"
 else
   ok "$name"
@@ -1172,7 +1173,9 @@ expect_ob_stop --guarded "obsidian-sync.sh stops when systemd can't list the Obs
 
 # The link file in the box user's global git ignore: the default file, once
 # however often it runs, or the file core.excludesFile names, after a last
-# line with no newline. A git config that can't be read stops the run.
+# line with no newline, also when an include sets it. A git config that can't
+# be read, an ignore file that can't be written and a relative
+# core.excludesFile each stop the run.
 ob_ignore="$T/home/.config/git/ignore"
 fresh_home
 first=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) && rc=0 || rc=$?
@@ -1194,6 +1197,35 @@ if [ "$rc" -ne 0 ] || [ "$(cat "$T/home/my-ignore")" != $'*.log\n.obsidian-sync-
 else
   ok "obsidian-sync.sh adds the link file to the git ignore core.excludesFile names, on a line of its own"
 fi
+fresh_home
+printf '[include]\n\tpath = ~/inc.gitconfig\n' >"$T/home/.gitconfig"
+printf '[core]\n\texcludesFile = ~/my-ignore\n' >"$T/home/inc.gitconfig"
+out=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) && rc=0 || rc=$?
+name="obsidian-sync.sh adds the link file to the git ignore a core.excludesFile set through include.path names"
+if [ "$rc" -ne 0 ] || [ "$(cat "$T/home/my-ignore" 2>&1)" != .obsidian-sync-linked ] || [ -e "$ob_ignore" ]; then
+  bad "$name" "exit $rc"$'\n'"$out"
+else
+  ok "$name"
+fi
+fresh_home
+printf '[core]\n\texcludesFile = .gitignore\n' >"$T/home/.gitconfig"
+if out=$(cd "$T/home" && run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) ||
+  [[ $out != *"!! core.excludesFile is .gitignore, not a full path, so this can't tell which file git reads in a vault. Set it to a full path or one starting ~/, then run this again"* ]] ||
+  [ -e "$T/home/.gitignore" ] || [ -e "$ob_ignore" ]; then
+  bad "obsidian-sync.sh stops on a relative core.excludesFile, writing no ignore file" "$out"
+else
+  ok "obsidian-sync.sh stops on a relative core.excludesFile, writing no ignore file"
+fi
+fresh_home
+mkdir -p "$T/home/.config"
+: >"$T/home/.config/git"
+if out=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) ||
+  [[ $out != *"!! Can't write $ob_ignore, so git doesn't ignore .obsidian-sync-linked. Add that line to it by hand, then run this again"* ]]; then
+  bad "obsidian-sync.sh stops when it can't write the global git ignore" "$out"
+else
+  ok "obsidian-sync.sh stops when it can't write the global git ignore"
+fi
+rm -f "$T/home/.config/git"
 fresh_home
 printf '[core\n' >"$T/home/.gitconfig"
 if out=$(run REPOS="app=org/app" VAULTS= bash "$REPO/optional/obsidian-sync.sh" 2>&1) ||
