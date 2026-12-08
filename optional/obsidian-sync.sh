@@ -44,13 +44,6 @@ STARTED="$HOME/.config/obsidian-sync/started"
 # too: change both together.
 LINKED_MARK=.obsidian-sync-linked
 UNIT_FILE="$UNITS/obsidian-sync@.service"
-# Set once the installed unit checks for LINKED_MARK. Until then, a linked
-# folder may lack it: the run that installs the check marks those first.
-guarded=
-if [ -e "$UNIT_FILE" ]; then
-  installed_unit=$(cat "$UNIT_FILE") || die "Can't read $UNIT_FILE (the message is above), so this can't tell whether it checks for $LINKED_MARK"
-  if grep -q '^ExecCondition=' <<<"$installed_unit"; then guarded=1; fi
-fi
 
 # Names each unit for a folder not in VAULTS, and lists those folders in
 # STRAY_DIRS.
@@ -78,6 +71,17 @@ if [ ${#VAULT_DIRS[@]} -eq 0 ]; then
   note_stray_units
   exit 0
 fi
+
+# The installed unit records whether this box's linked folders were marked:
+# the run that installs its check for LINKED_MARK marks them first, and no
+# later run does. So only a unit that provably doesn't exist, or a readable one
+# with no check, lets this run mark them, and one it can't read stops it.
+guarded=
+case $(key_file_state "$UNIT_FILE") in
+  absent) ;;
+  present) if grep -q '^ExecCondition=' "$UNIT_FILE"; then guarded=1; fi ;;
+  *) die "Can't read $UNIT_FILE, so this can't tell whether it checks for $LINKED_MARK" ;;
+esac
 
 [ "$(loginctl show-user "$BOX_USER" --property=Linger --value 2>/dev/null)" = yes ] ||
   die "lingering is off for $BOX_USER, so the syncs would stop at logout. Run 01-base.sh as root, which turns it on."

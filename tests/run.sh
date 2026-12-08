@@ -966,12 +966,12 @@ expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder before
 # The two vaults' first run, which installs the unit with its check and marks
 # each folder it links.
 ob_guarded() {
-  local out
+  local out rc
   ob_fixture
-  out=$(obsync) || true
-  if ! grep -qxF "$OB_GUARD" "$OB_UNIT" 2>/dev/null || [ ! -e "$T/home/Workspace/notes/.obsidian-sync-linked" ] ||
-    [ ! -e "$T/home/Workspace/journal/.obsidian-sync-linked" ]; then
-    bad "ob_guarded: the setup run left no unit check or no link files, so the test after it checks nothing" "$out"
+  out=$(obsync) && rc=0 || rc=$?
+  if [ "$rc" -ne 0 ] || ! grep -qxF "$OB_GUARD" "$OB_UNIT" 2>/dev/null ||
+    [ ! -e "$T/home/Workspace/notes/.obsidian-sync-linked" ] || [ ! -e "$T/home/Workspace/journal/.obsidian-sync-linked" ]; then
+    bad "ob_guarded: the setup run failed or left no unit check or no link files, so the test after it checks nothing" "exit $rc"$'\n'"$out"
   fi
   : >"$LOG"
 }
@@ -994,19 +994,26 @@ if [ -e "$T/home/Workspace/notes/.obsidian-sync-linked" ]; then
 else
   ok "obsidian-sync.sh leaves a linked folder with no link file unmarked when it stops"
 fi
-# A unit file it can't read may be one that checks for the link file.
-ob_guarded
-rm -f "$T/home/Workspace/notes/.obsidian-sync-linked"
-chmod 000 "$OB_UNIT"
-out=$(obsync) && rc=0 || rc=$?
-chmod 644 "$OB_UNIT"
-name="obsidian-sync.sh stops when it can't read the installed unit, marking no folder"
-if [ "$rc" -eq 0 ] || [[ $out != *"Can't read $OB_UNIT"* ]] || [ -e "$T/home/Workspace/notes/.obsidian-sync-linked" ] ||
-  ! grep -qxF "$OB_GUARD" "$OB_UNIT" || grep -qE '^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG"; then
-  bad "$name" "exit $rc"$'\n'"$out"
-else
-  ok "$name"
-fi
+# A unit file it can't read may be one that checks for the link file, and so
+# may one in a folder it can't search.
+for blocked in "$OB_UNIT" "${OB_UNIT%/*}"; do
+  ob_guarded
+  rm -f "$T/home/Workspace/notes/.obsidian-sync-linked"
+  mode=$(stat -c %a "$blocked")
+  chmod 000 "$blocked"
+  out=$(obsync) && rc=0 || rc=$?
+  empty=$(obsync REPOS="app=example-org/app" VAULTS=) && rc_empty=0 || rc_empty=$?
+  chmod "$mode" "$blocked"
+  name="obsidian-sync.sh stops when it can't read the installed unit (${blocked##*/} blocked), marking no folder"
+  if [ "$rc" -eq 0 ] || [[ $out != *"Can't read $OB_UNIT"* ]] || [ -e "$T/home/Workspace/notes/.obsidian-sync-linked" ] ||
+    ! grep -qxF "$OB_GUARD" "$OB_UNIT" || grep -qE '^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG"; then
+    bad "$name" "exit $rc"$'\n'"$out"
+  elif [ "$rc_empty" -ne 0 ] || [[ $empty != *"==> VAULTS is empty: no vaults to sync"* ]]; then
+    bad "$name: an empty VAULTS no longer exits before the unit check" "exit $rc_empty"$'\n'"$empty"
+  else
+    ok "$name, and an empty VAULTS still exits before the check"
+  fi
+done
 ob_guarded
 rm -f "$T/home/Workspace/notes/.obsidian-sync-linked" "$T/home/.config/obsidian-headless/auth_token"
 expect_ob_stop --guarded "obsidian-sync.sh stops on a linked vault's folder with no link file before it checks the sign-in" \
