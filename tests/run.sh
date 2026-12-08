@@ -691,14 +691,30 @@ else
   ok "03-repos.sh names a failed pull and installs nothing on top of it"
 fi
 
-# A folder that isn't a clone: app holds a note, as a vault's folder would, or
-# only a file whose name is a newline, and api is empty.
-for f in note.md $'\n'; do
+# A folder that isn't a clone, and api, which is empty: app holds a note, as a
+# vault's folder would, or only a file whose name is a newline, or is a link
+# to a folder holding a note, or is an empty folder whose listing fails.
+mkdir -p "$T/findfail"
+STUBS="$T/findfail" stub find 'case " $* " in *"/Workspace/app "*) exit 1 ;; esac
+exec /usr/bin/find "$@"'
+for fixture in note newline link unlisted; do
   fresh_home
+  rm -rf "$T/linked"
   mkdir -p "$T/home/Workspace/app" "$T/home/Workspace/api"
-  touch "$T/home/Workspace/app/$f"
-  name="03-repos.sh names a folder holding $(printf '%q' "$f") that isn't a clone, clones nothing into it, and clones into an empty one"
-  if out=$(run bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1); then
+  over=()
+  case $fixture in
+    note) touch "$T/home/Workspace/app/note.md" ;;
+    newline) touch "$T/home/Workspace/app/"$'\n' ;;
+    link)
+      rmdir "$T/home/Workspace/app"
+      mkdir -p "$T/linked"
+      touch "$T/linked/note.md"
+      ln -s "$T/linked" "$T/home/Workspace/app"
+      ;;
+    unlisted) over=("PATH=$T/findfail:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin") ;;
+  esac
+  name="03-repos.sh stops on a folder that isn't a clone ($fixture), clones nothing into it, and clones into an empty one"
+  if out=$(run ${over[@]+"${over[@]}"} bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1); then
     bad "$name: exited 0" "$out"
   elif [[ $out != *"!!   app: ~/Workspace/app already holds files and isn't a git clone, so example-org/app can't be cloned into it. If it is a vault this box syncs, stop and unlink its sync first (README, \"Obsidian vaults\"). Then move the folder aside and run this again"* ]] ||
     grep -q '^gh repo clone example-org/app ' "$LOG"; then
@@ -711,12 +727,24 @@ for f in note.md $'\n'; do
 done
 # A linked worktree or a --separate-git-dir clone, whose .git is a file.
 fresh_home
-mkdir -p "$T/home/Workspace/app/.git" "$T/home/Workspace/api"
-echo "gitdir: $T/elsewhere" >"$T/home/Workspace/api/.git"
+rm -rf "$T/elsewhere"
+mkdir -p "$T/home/Workspace/app/.git"
+git init -q --separate-git-dir "$T/elsewhere" "$T/home/Workspace/api"
 if ! out=$(run bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1) || [[ $out != *"==> api exists, pulling"* ]] || grep -q '^gh repo clone' "$LOG"; then
   bad "03-repos.sh pulls a checkout whose .git is a file" "$out"$'\n'"$(cat "$LOG")"
 else
   ok "03-repos.sh pulls a checkout whose .git is a file"
+fi
+# A .git file whose repository has gone, as in a copied worktree.
+fresh_home
+mkdir -p "$T/home/Workspace/app/.git" "$T/home/Workspace/api"
+echo "gitdir: $T/gone" >"$T/home/Workspace/api/.git"
+if out=$(run bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1) ||
+  [[ $out != *"!!   api: ~/Workspace/api already holds files and isn't a git clone"* ]] ||
+  [[ $out == *"==> api exists, pulling"* ]] || grep -q '^gh repo clone' "$LOG"; then
+  bad "03-repos.sh stops on a .git file that points at no repository" "$out"$'\n'"$(cat "$LOG")"
+else
+  ok "03-repos.sh stops on a .git file that points at no repository"
 fi
 
 fresh_home

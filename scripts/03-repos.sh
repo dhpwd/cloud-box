@@ -150,15 +150,16 @@ install_node() {
 # as not empty, so only a missing or empty folder reaches the clone.
 is_empty_dir() {
   local first
-  [ -d "$1" ] && first=$(find "$1" -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$first" ]
+  [ -d "$1" ] && first=$(find -H "$1" -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$first" ]
 }
 
 for i in "${!REPO_DIRS[@]}"; do
   dir=${REPO_DIRS[$i]}
   slug=${REPO_SLUGS[$i]}
   path="$WORKSPACE/$dir"
-  # A linked worktree or a --separate-git-dir clone has a .git file.
-  if [ -e "$path/.git" ]; then
+  # A linked worktree or a --separate-git-dir clone has a .git file. It counts
+  # as a clone only where git resolves it to a repository.
+  if [ -d "$path/.git" ] || { [ -f "$path/.git" ] && git rev-parse --resolve-git-dir "$path/.git" >/dev/null 2>&1; }; then
     echo "==> $dir exists, pulling"
     if ! git -C "$path" pull --ff-only; then
       failed+=("$dir: git pull --ff-only failed (git's message is above). The clone is left as it is")
