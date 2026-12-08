@@ -829,6 +829,8 @@ obsync() {
       bash "$REPO/optional/obsidian-sync.sh" 2>&1
 }
 OB_UNIT="$T/home/.config/systemd/user/obsidian-sync@.service"
+# The unit's check for the file that marks a folder as linked.
+OB_GUARD='ExecCondition=/usr/bin/test -e %h/Workspace/%i/.obsidian-sync-linked'
 leaks() { [[ $1 != *"$OB_TOKEN"* && $1 != *"$OB_PASSWORD"* ]]; }
 restarted_each_vault() {
   grep -qx 'systemctl --user restart obsidian-sync@notes.service' "$LOG" &&
@@ -841,13 +843,13 @@ ob_link() { # vault ID, folder
   printf '%s' "$2" >"$T/ob/links/$1"
 }
 # [--guarded] name, each expected text, --, then NAME=value overrides. Passes
-# only if the script stops before linking anything, writing a unit or starting
-# a sync. With --guarded, on a box whose unit is installed, the unit file must
-# be unchanged and the stop must come before the sign-in check.
+# only if the script stops before linking anything, writing or changing the
+# unit or starting a sync. With --guarded, for a box whose unit is installed,
+# it must also stop before the sign-in check.
 expect_ob_stop() {
-  local name out w unit_before wants=() guarded=
+  local name out w unit_before wants=() calls='^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)'
   if [ "$1" = --guarded ]; then
-    guarded=1
+    calls="^ob sync-list-remote|$calls"
     shift
   fi
   name=$1
@@ -858,10 +860,6 @@ expect_ob_stop() {
   done
   shift
   unit_before=$(cat "$OB_UNIT" 2>/dev/null || true)
-  if [ -n "$guarded" ] && [ -z "$unit_before" ]; then
-    bad "$name: no unit installed before the run"
-    return
-  fi
   if out=$(obsync "$@"); then
     bad "$name: exited 0" "$out"
     return
@@ -872,17 +870,9 @@ expect_ob_stop() {
       return
     fi
   done
-  if [ -n "$guarded" ]; then
-    if grep -qE '^ob sync-(list-remote|setup)|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG" ||
-      [ "$(cat "$OB_UNIT" 2>/dev/null)" != "$unit_before" ]; then
-      bad "$name: checked the sign-in, linked a vault, changed the unit or started a sync before stopping" "$out"$'\n'"$(cat "$LOG")"
-      return
-    fi
-  elif grep -qE '^ob sync-setup|^systemctl --user (daemon-reload|enable|start|restart)' "$LOG" || [ -e "$OB_UNIT" ]; then
-    bad "$name: linked a vault, wrote a unit or started a sync before stopping" "$out"$'\n'"$(cat "$LOG")"
-    return
-  fi
-  if ! leaks "$out"; then
+  if grep -qE "$calls" "$LOG" || [ "$(cat "$OB_UNIT" 2>/dev/null)" != "$unit_before" ]; then
+    bad "$name: made a call matching $calls, or changed the unit, before stopping" "$out"$'\n'"$(cat "$LOG")"
+  elif ! leaks "$out"; then
     bad "$name: printed the sign-in token or a password" "$out"
   else
     ok "$name"
@@ -1070,7 +1060,7 @@ elif [ "$setups" != "ob sync-setup --vault id-notes --path $T/home/Workspace/not
 elif [ ! -f "$OB_UNIT" ] || ! grep -qxF "ExecStart=/bin/bash -lc 'unset OBSIDIAN_AUTH_TOKEN; exec ob sync --continuous --path %h/Workspace/%i'" "$OB_UNIT"; then
   bad "obsidian-sync.sh first run writes the unit" "$(cat "$OB_UNIT" 2>&1)"
 elif ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qxF 'RestartPreventExitStatus=200' "$OB_UNIT" ||
-  ! grep -qxF 'ExecCondition=/usr/bin/test -e %h/Workspace/%i/.obsidian-sync-linked' "$OB_UNIT"; then
+  ! grep -qxF "$OB_GUARD" "$OB_UNIT"; then
   bad "obsidian-sync.sh first run's unit starts only in a folder that exists and holds its link file, and stays down without one" "$(cat "$OB_UNIT")"
 elif [ ! -f "$T/home/Workspace/notes/.obsidian-sync-linked" ] || [ ! -f "$T/home/Workspace/journal/.obsidian-sync-linked" ]; then
   bad "obsidian-sync.sh first run writes the link file in each folder it links" "$(ls -A "$T/home/Workspace"/* 2>&1)"
@@ -1178,7 +1168,7 @@ for older in ExecCondition 'ExecCondition RestartPreventExitStatus' 'ExecConditi
   upgraded=$(obsync REPOS="app=org/app") && rc=0 || rc=$?
   name="obsidian-sync.sh rewrites an older box's unit without ${older// / or } and restarts every sync"
   if [ "$rc" -ne 0 ] || ! grep -qxF 'WorkingDirectory=%h/Workspace/%i' "$OB_UNIT" || ! grep -qxF 'RestartPreventExitStatus=200' "$OB_UNIT" ||
-    ! grep -qxF 'ExecCondition=/usr/bin/test -e %h/Workspace/%i/.obsidian-sync-linked' "$OB_UNIT" ||
+    ! grep -qxF "$OB_GUARD" "$OB_UNIT" ||
     ! grep -qx 'systemctl --user daemon-reload' "$LOG" || grep -q '^ob sync-setup' "$LOG" || ! restarted_each_vault; then
     bad "$name" "$upgraded"$'\n'"$(cat "$LOG")"
   else
@@ -1196,7 +1186,7 @@ mkdir -p "$T/home/Workspace/side"
 touch "$T/active/obsidian-sync@side.service"
 out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active") && rc=0 || rc=$?
 name="obsidian-sync.sh marks each linked folder and each other sync's folder as it installs the unit's check, then restarts every sync"
-if [ "$rc" -ne 0 ] || [[ $out == *"!!"* ]] || ! grep -qxF 'ExecCondition=/usr/bin/test -e %h/Workspace/%i/.obsidian-sync-linked' "$OB_UNIT" ||
+if [ "$rc" -ne 0 ] || [[ $out == *"!!"* ]] || ! grep -qxF "$OB_GUARD" "$OB_UNIT" ||
   ! grep -qx 'systemctl --user daemon-reload' "$LOG" || ! restarted_each_vault ||
   [ "$(unit_calls side)" != 'systemctl --user restart obsidian-sync@side.service' ]; then
   bad "$name" "$out"$'\n'"$(cat "$LOG")"
@@ -1391,10 +1381,10 @@ ob_stray_stays_down() {
   touch "$T/stays-down/obsidian-sync@side.service"
 }
 ob_stray_retry="   side isn't in VAULTS, so running this again skips it while it is down. Its sync retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status obsidian-sync@side.service"
-ob_stray_down() { # name, journal, expected text
-  local out st
+ob_stray_down() { # name, journal, expected text, then what ends the output after it (default: the retry line)
+  local out st tail=${4-$'\n'"$ob_stray_retry"}
   out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="$2") && st=0 || st=$?
-  if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'* || $out != *"$3"$'\n'"$ob_stray_retry" ]]; then
+  if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'* || $out != *"$3$tail" ]]; then
     bad "$1" "exit $st"$'\n'"$out"
   elif [[ $3 != *"run this again"* && $out == *"run this again"* ]]; then
     bad "$1: names a rerun" "$out"
@@ -1444,16 +1434,9 @@ ob_stray_down "obsidian-sync.sh prints no part of a linked vault ID that holds a
   "     ob sync-setup --vault \"<ID>\" --path $T/home/Workspace/side --device-name \"Cloud box\"
    ob sync-list-remote lists the vault IDs."
 ob_stray_stays_down
-skipped="   Its start was skipped: $T/home/Workspace/side has no .obsidian-sync-linked, so it may not be the folder that was linked. If every note and attachment is there: touch $(printf '%q' "$T/home/Workspace/side")/.obsidian-sync-linked, then: systemctl --user restart obsidian-sync@side.service"
-out=$(obsync STUB_RC_UNITS="obsidian-sync@side.service:active" STUB_JOURNAL="obsidian-sync@side.service: Skipped due to 'exec-condition'.") && st=0 || st=$?
-name="obsidian-sync.sh names a skipped start of a restarted sync not in VAULTS with the touch and its restart, and no retry line"
-if [ "$st" -ne 1 ] || [[ $out != *"!! side: not active"$'\n'"$skipped" ]]; then
-  bad "$name" "exit $st"$'\n'"$out"
-elif [[ $out == *"retries every 30 seconds"* || $out == *"run this again"* ]]; then
-  bad "$name: names a retry or a rerun" "$out"
-else
-  ok "$name"
-fi
+ob_stray_down "obsidian-sync.sh names a skipped start of a restarted sync not in VAULTS with the touch and its restart, and no retry line" \
+  "obsidian-sync@side.service: Skipped due to 'exec-condition'." \
+  "   Its start was skipped: $T/home/Workspace/side has no .obsidian-sync-linked, so it may not be the folder that was linked. If every note and attachment is there: touch $(printf '%q' "$T/home/Workspace/side")/.obsidian-sync-linked, then: systemctl --user restart obsidian-sync@side.service" ""
 ob_stray_stays_down
 ob_stray_down "obsidian-sync.sh keeps the sign-in steps' rerun for a restarted sync not in VAULTS, and ends with its retry line" \
   "Failed to authenticate: Invalid token" \

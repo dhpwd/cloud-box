@@ -40,8 +40,8 @@ UNITS="$HOME/.config/systemd/user"
 # a dot), so a run that stops before the restart leaves it to the next run.
 # The folder holds nothing else.
 STARTED="$HOME/.config/obsidian-sync/started"
-# Marks a folder as the one linked to its vault: the unit starts a sync only in
-# a folder holding it, and names it too.
+# Marks a folder as the one linked to its vault. The unit text below names it
+# too: change both together.
 LINKED_MARK=.obsidian-sync-linked
 UNIT_FILE="$UNITS/obsidian-sync@.service"
 # Set once the installed unit checks for LINKED_MARK. Until then, a linked
@@ -99,6 +99,8 @@ fi
 # vault's sync.
 local_links=$(ob sync-list-local --json) || die "ob sync-list-local failed (its message is above)"
 unsafe=
+# The dirs linked before this run whose folder is there and passes this check.
+linked_dirs=()
 for dir in "${VAULT_DIRS[@]}"; do
   folder="$WORKSPACE/$dir"
   is_linked=$(jq --arg p "$folder" 'any(.vaults[]; .path == $p)' <<<"$local_links")
@@ -114,6 +116,7 @@ for dir in "${VAULT_DIRS[@]}"; do
     echo "   If every note and attachment is in it, mark it: touch $(printf '%q' "$folder")/$LINKED_MARK" >&2
     echo "   Otherwise move it aside and unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$folder")" >&2
   else
+    linked_dirs+=("$dir")
     continue
   fi
   unsafe=1
@@ -296,13 +299,7 @@ if [ "$(cat "$UNIT_FILE" 2>/dev/null)" != "$unit_text" ]; then
   # each sync starts as it did before. No later run marks one: that would pass
   # a folder recreated since.
   if [ -z "$guarded" ]; then
-    marking=()
-    for dir in "${VAULT_DIRS[@]}"; do
-      folder="$WORKSPACE/$dir"
-      [ -d "$folder" ] || continue
-      is_linked=$(jq --arg p "$folder" 'any(.vaults[]; .path == $p)' <<<"$local_links")
-      if [ "$is_linked" = true ]; then marking+=("$dir"); fi
-    done
+    marking=(${linked_dirs[@]+"${linked_dirs[@]}"})
     for dir in ${STRAY_DIRS[@]+"${STRAY_DIRS[@]}"}; do
       if stray_folder "$dir"; then marking+=("$dir"); fi
     done
@@ -448,12 +445,7 @@ for i in "${!checked[@]}"; do
       echo "   Obsidian is signed out, or refused the stored sign-in. $refused_step" >&2
       ;;
     *"Skipped due to 'exec-condition'"*)
-      if [ -n "$rerun" ]; then
-        then_what=$rerun
-      else
-        then_what=", then: systemctl --user restart $unit"
-      fi
-      echo "   Its start was skipped: $WORKSPACE/$dir has no $LINKED_MARK, so it may not be the folder that was linked. If every note and attachment is there: touch $(printf '%q' "$WORKSPACE/$dir")/$LINKED_MARK$then_what" >&2
+      echo "   Its start was skipped: $WORKSPACE/$dir has no $LINKED_MARK, so it may not be the folder that was linked. If every note and attachment is there: touch $(printf '%q' "$WORKSPACE/$dir")/$LINKED_MARK${rerun:-", then: systemctl --user restart $unit"}" >&2
       # A skipped start doesn't retry.
       retry=
       ;;
