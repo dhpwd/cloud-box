@@ -455,6 +455,9 @@ for i in "${!checked[@]}"; do
       echo "   Obsidian is signed out, or refused the stored sign-in. $refused_step" >&2
       ;;
     *"Skipped due to 'exec-condition'"*)
+      # A missing folder logs this line too (its chdir fails inside the
+      # condition), but this run has checked each folder is there, so only one
+      # gone during the settle wait gets this message.
       echo "   Its start was skipped: $WORKSPACE/$dir has no $LINKED_MARK, so it may not be the folder that was linked. If every note and attachment is there: touch $(printf '%q' "$WORKSPACE/$dir")/$LINKED_MARK${rerun:-", then: systemctl --user restart $unit"}" >&2
       # A skipped start doesn't retry.
       retry=
