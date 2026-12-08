@@ -315,6 +315,20 @@ To move a folder from `REPOS` to `VAULTS` or back: if it is a vault, stop its sy
 
 A session on the box can also add a folder, or a vault once one already syncs, for the Claude apps without root: the box skill has the steps. Such a folder isn't in `box.env`, so `05-remote-control.sh` and `optional/obsidian-sync.sh` name its unit in their "not in RC_REPOS" or "not in VAULTS" note. If it is running, they restart it with the others after a new Obsidian sign-in, a client update or a change to `RC_SPAWN` or `RC_CAPACITY` – except a server in a folder with no commit under `RC_SPAWN=worktree`, which would fail to start, so `05-remote-control.sh` leaves it running and names it.
 
+## Updating a built box
+
+A box stays at the commit it was built from until its checkout is updated. To update it, as root (`ssh root@<box name>`, or the provider's console), check the checkout and pull it:
+
+```bash
+if out=$(find /opt/cloud-box \( -type l -o ! -uid 0 -o -perm /022 \) -print -quit && find / /opt -maxdepth 0 \( -type l -o ! -uid 0 -o -perm /022 \) -print) && [ -z "$out" ]; then git -C /opt/cloud-box pull --ff-only; else echo "refusing: ${out:-the checkout scan failed} (a symlink, not root's, or writable by another account). Make a fresh clone"; false; fi
+```
+
+The pull lists the files it changed. Run again, in the order of the build's steps, each listed script the box uses: `scripts/01-base.sh` as root, through the same line with `/opt/cloud-box/scripts/01-base.sh` in place of the pull, `scripts/03-repos.sh` as the box user, `optional/obsidian-sync.sh` in a box-user session on the owner's laptop, and an optional script as its section says. A change to `scripts/lib.sh` means every script the box uses. Then, whatever the list says, finish with `scripts/05-remote-control.sh` as the box user. It installs the box skill from the checkout, so a session's steps match the scripts, and restarts only the servers whose settings changed.
+
+Never run `02-tailscale-lockdown.sh` or `06-handover.sh` again on a built box. A change to either that built boxes need comes with a notice at the top of this README.
+
+If the line refuses or the pull fails (on a box built from a particular revision it has no branch to pull), make a fresh clone: move `/opt/cloud-box` aside, clone it again as in step 1, read the old `box.env` through and copy it across.
+
 ## If a setup is interrupted
 
 Every script is safe to run again and stops, naming the step to resume, when something it needs is missing.
