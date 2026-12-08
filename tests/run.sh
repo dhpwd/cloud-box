@@ -738,6 +738,18 @@ if [[ $out != *"Workspace/notes $rc_vault_step"* || $out == *"03-repos.sh"* ]]; 
 else
   ok "05-remote-control.sh sends a missing folder in both REPOS and VAULTS to the vault step, not 03-repos.sh"
 fi
+# 03-repos.sh clones every missing repo, so that folder comes ahead of a
+# missing repo named first, whether or not it has a server of its own.
+for rc in "" app; do
+  fresh_home
+  out=$(run REPOS="app=org/app notes=org/notes" VAULTS="notes=Notes" RC_REPOS="$rc" bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
+  name="05-remote-control.sh names a missing folder in both REPOS and VAULTS ahead of a missing repo, with RC_REPOS=${rc:-(unset)}"
+  if [[ $out != *"Workspace/notes $rc_vault_step"* || $out == *"03-repos.sh"* ]]; then
+    bad "$name" "$out"
+  else
+    ok "$name"
+  fi
+done
 # Its server already running as wanted, so the script doesn't wait for a start.
 fresh_home
 mkdir -p "$T/home/Workspace/notes"
@@ -860,7 +872,7 @@ ob_missing_lines() {
   printf '%s\n' \
     "!! $1: $p is missing, but it is still linked to an Obsidian Sync vault. A sync that starts on an empty or part-filled folder there deletes the missing notes and attachments from Obsidian on every device." \
     "   First stop its sync: systemctl --user disable --now obsidian-sync@$1.service" \
-    "   Then put the whole folder back, every note and attachment, or unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $p" \
+    "   Then put the whole folder back, every note and attachment, or unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$p")" \
     "   A download brings back only what the remote vault still has. Notes a sync already deleted come back from Obsidian Sync's version history or the owner's own copy (README, \"Obsidian vaults\")."
 }
 ob_missing_stop="!! Do this for every vault named above, then run this again."
@@ -868,6 +880,17 @@ ob_fixture
 ob_link id-journal "$T/home/Workspace/journal"
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
 expect_ob_stop "obsidian-sync.sh stops on a linked vault whose folder is missing, naming its unit's stop and then the recovery" \
+  "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" --
+# A folder there would get past the stop on the next run.
+if [ -e "$T/home/Workspace/notes" ]; then
+  bad "obsidian-sync.sh leaves a linked vault's missing folder missing when it stops"
+else
+  ok "obsidian-sync.sh leaves a linked vault's missing folder missing when it stops"
+fi
+# ob takes a link's ID from a folder name, which can be only newlines.
+ob_fixture
+printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/"$'\n'
+expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder whatever the link's ID holds" \
   "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" --
 ob_fixture
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
@@ -883,7 +906,7 @@ rm "$T/home/.config/obsidian-headless/auth_token"
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
 expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder before it checks the sign-in" \
   "$(ob_missing_lines notes)"$'\n'"$ob_missing_stop" --
-# Not linked, the same folder gets the clone-first stop above.
+# Linked here. The clone-first check above is the same folder unlinked.
 ob_fixture
 printf '%s' "$T/home/Workspace/notes" >"$T/ob/links/id-notes"
 expect_ob_stop "obsidian-sync.sh stops on a linked vault's missing folder that is also a repo, rather than sending the owner to clone into it" \

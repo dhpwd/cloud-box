@@ -94,8 +94,8 @@ missing=
 for dir in "${VAULT_DIRS[@]}"; do
   folder="$WORKSPACE/$dir"
   [ ! -d "$folder" ] || continue
-  link_ids=$(jq -r --arg p "$folder" '.vaults[] | select(.path == $p) | .id' <<<"$local_links")
-  [ -n "$link_ids" ] || continue
+  is_linked=$(jq --arg p "$folder" 'any(.vaults[]; .path == $p)' <<<"$local_links")
+  [ "$is_linked" = true ] || continue
   echo "!! $dir: $folder is missing, but it is still linked to an Obsidian Sync vault. A sync that starts on an empty or part-filled folder there deletes the missing notes and attachments from Obsidian on every device." >&2
   echo "   First stop its sync: systemctl --user disable --now obsidian-sync@$dir.service" >&2
   echo "   Then put the whole folder back, every note and attachment, or unlink it, and the next run links a new folder and downloads the notes: ob sync-unlink --path $(printf '%q' "$folder")" >&2
@@ -249,9 +249,9 @@ mkdir -p "$UNITS"
 # the stored sign-in this script checked. WorkingDirectory stops a start in a
 # missing folder: ob would recreate it, read it as every note deleted, and
 # delete them from the remote vault. Exit 200 is systemd's own status for a
-# failed chdir, so a unit whose folder is missing stays failed until someone
-# restarts it, and nothing that later recreates the folder starts a sync on
-# part of it.
+# failed chdir, so a unit whose folder is missing stays failed until it is
+# started again, by hand or at the next boot, and a folder recreated before
+# then doesn't start a sync on part of it.
 unit_text=$(
   cat <<'UNIT'
 [Unit]
