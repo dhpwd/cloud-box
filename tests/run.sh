@@ -359,6 +359,9 @@ vault_refusal "with other characters in the local directory" "VAULTS entry 'my n
 vault_refusal "repeating a local directory" "VAULTS entry 'notes=Other': the local directory 'notes' is repeated" "notes=Notes; notes=Other"
 vault_refusal "naming a remote vault twice" "VAULTS entry 'b = My Notes': the remote vault 'My Notes' is named twice" "a=My Notes; b = My Notes"
 vault_refusal "list over two lines" "VAULTS must be on one line" $'notes=Notes;\njournal=Journal'
+vault_refusal "naming a dir also in REPOS" \
+  "VAULTS entry 'app=App Notes': 'app' is also in REPOS. A folder on the box syncs one way: keep it in REPOS to clone it from GitHub, or in VAULTS to sync it with Obsidian Sync, and take it out of the other (README, \"Obsidian vaults\")" \
+  "journal=Journal; app=App Notes"
 expect_refusal "RC_SPAWN=worktree is refused for a vault without git" \
   "RC_SPAWN=worktree: the Remote Control entry 'notes' is a vault with no git repository, and worktree mode needs a git repository" \
   REPOS="app=org/app" VAULTS="notes=Notes" RC_SPAWN=worktree bash "$REPO/scripts/03-repos.sh"
@@ -378,9 +381,6 @@ if [ "$out" = "$want" ]; then
 else
   bad "VAULTS alone passes, its entries trimmed, and each vault gets a Remote Control server" "$out"
 fi
-expect_refusal "a vault dir that is also in REPOS is refused, naming the choice" \
-  "VAULTS entry 'notes=Personal Notes': 'notes' is also in REPOS. A folder on the box syncs one way: keep it in REPOS to clone it from GitHub, or in VAULTS to sync it with Obsidian Sync, and take it out of the other (README, \"Obsidian vaults\")" \
-  REPOS="app=org/app notes=org/notes" VAULTS="journal=Journal; notes=Personal Notes" bash "$REPO/scripts/03-repos.sh"
 out=$(inputs REPOS="app=org/app api=org/api" VAULTS="notes=Personal Notes; journal=Journal")
 if [ "$(sed -n 's/^rc=//p' <<<"$out")" = "app api notes journal" ]; then
   ok "repos and vaults in separate dirs pass, and the default RC_REPOS lists the repos, then the vaults"
@@ -696,7 +696,7 @@ fi
 fresh_home
 mkdir -p "$T/home/Workspace/app" "$T/home/Workspace/api"
 touch "$T/home/Workspace/app/note.md"
-if out=$(run bash "$REPO/scripts/03-repos.sh" 2>&1); then
+if out=$(run bash "$REPO/scripts/03-repos.sh" --clone-only 2>&1); then
   bad "03-repos.sh stops on a folder that holds files and isn't a clone: exited 0" "$out"
 elif [[ $out != *"!!   app: ~/Workspace/app already holds files and isn't a git clone, so example-org/app can't be cloned into it. If it is a vault this box syncs, stop and unlink its sync first (README, \"Obsidian vaults\"). Then move the folder aside and run this again"* ]] ||
   grep -q '^gh repo clone example-org/app ' "$LOG"; then
@@ -740,9 +740,8 @@ mkdir -p "$T/home/Workspace/notes"
 out=$(run REPOS="app=org/app" VAULTS="notes=Notes; journal=Journal" bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
 mkdir -p "$T/home/Workspace/app"
 out2=$(run REPOS="app=org/app" VAULTS="notes=Notes; journal=Journal" bash "$REPO/scripts/05-remote-control.sh" 2>&1) || true
-rc_vault_step="is missing – run optional/obsidian-sync.sh, which links a new vault or, for one whose folder has gone missing, stops and names the recovery"
 if [[ $out != *"Workspace/app is missing – run 03-repos.sh first"* ]] ||
-  [[ $out2 != *"Workspace/journal $rc_vault_step"* ]]; then
+  [[ $out2 != *"Workspace/journal is missing – run optional/obsidian-sync.sh, which links a new vault or, for one whose folder has gone missing, stops and names the recovery"* ]]; then
   bad "05-remote-control.sh names the step that makes a missing repo or vault folder" "$out"$'\n'"$out2"
 else
   ok "05-remote-control.sh names the step that makes a missing repo or vault folder"
