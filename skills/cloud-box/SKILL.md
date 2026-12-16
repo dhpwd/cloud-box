@@ -1,6 +1,6 @@
 ---
 name: cloud-box
-description: Use when a task needs admin rights you don't have (sudo, apt, a file under /etc) or a command has to run as root, before restarting a Remote Control server or Obsidian sync, when starting a new project, adding a repo or vault or installing a tool, or when asked how this box (the owner's cloud server) is set up, what you can't do on it or what can be changed on it.
+description: Use when a task needs admin rights you don't have (sudo, apt, a file under /etc) or a command has to run as root, before restarting a Remote Control server or Obsidian sync, when a vault's notes aren't syncing, when starting a new project, adding a repo or vault or installing a tool, or when asked how this box (the owner's cloud server) is set up, what you can't do on it or what can be changed on it.
 ---
 
 # The cloud box
@@ -40,7 +40,14 @@ journalctl --user -u claude-rc@<dir>.service -n 50 --no-pager
 
 - Restart one with `systemctl --user restart <unit>`. Restarting `claude-rc@<dir>.service` ends every session open in that folder, this one too if it runs there, so ask the owner first
 - If a note changes back right after you write it, the owner is probably typing in it on another device, and their version wins. Stop and ask before writing it again
-- Check a vault's sync with `ob sync-status --path ~/Workspace/<dir>`. A note changed by mistake comes back from Obsidian Sync's version history, where this box's edits show under the device name "Cloud box"
+- `ob sync-status --path ~/Workspace/<dir>` shows a vault's link and settings, not whether it syncs. A note changed by mistake comes back from Obsidian Sync's version history, where this box's edits show under the device name "Cloud box"
+- An `obsidian-sync@<dir>.service` that `systemctl` shows `active` can still be syncing nothing: when Obsidian stops accepting the box's sign-in, the sync keeps retrying and nothing tells the owner. When the owner says notes aren't arriving, or you check a vault's sync, read the latest connection result of the sync's current run:
+
+  ```bash
+  journalctl --user -u obsidian-sync@<dir>.service -I --no-pager -o cat | grep -E 'Connection successful|Failed to authenticate' | tail -1
+  ```
+
+  `Connection successful` means it's syncing. `Failed to authenticate: <reason>` means it isn't. If the reason names the Obsidian Sync subscription, the owner renews it in Obsidian's account settings. If it says "Vault not found", the remote vault was deleted or renamed: tell the owner. Otherwise Obsidian refused the box's sign-in, and the owner signs in again in their own box-user session (as under "What needs the owner"), one command at a time: `env -u OBSIDIAN_AUTH_TOKEN ob logout`, `env -u OBSIDIAN_AUTH_TOKEN ob login`, where they type their Obsidian email, password and any 2FA code, then `/opt/cloud-box/optional/obsidian-sync.sh`, which restarts every sync that started before the new sign-in. Then run the check again. If it prints nothing, the sync hasn't connected yet this run: wait a minute and run it again, and if it still prints nothing, show the owner `journalctl --user -u obsidian-sync@<dir>.service -n 30 --no-pager`
 
 ## A new project in the Claude apps
 
