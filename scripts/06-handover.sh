@@ -63,5 +63,7 @@ Handover done.
   Owner: then set root's new password in Netcup's Server Control Panel, your
   server → Access → "Set Root Password". If it needs the server powered off,
   power it off, set the password, then start it: every server comes back by
-  itself. Until then the emailed password still opens the console.
+  itself. Until then the emailed password still opens the console. Then sign
+  in once as root with the new password in the panel's web console (Screen),
+  and exit. If it's refused, set the password again and retry.
 MSG

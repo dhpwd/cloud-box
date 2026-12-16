@@ -56,7 +56,7 @@ This is the order when I build a box for someone else. "Root" and "box user" are
 | Step | Who and where                                                                                                                             | What                                                                                                                                                                                                                                 |
 | ---- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 1    | Operator, root                                                                                                                            | Add the operator's key with `ssh-copy-id`, unless it is already there, then clone this repo to `/opt/cloud-box`, write `box.env`, run `01-base.sh`. Public SSH is key-only from here, before anything of the owner's reaches the box |
-| 2    | Operator, root, then owner                                                                                                                | `02-tailscale-lockdown.sh up`. The owner signs in to Tailscale and proves two routes in: their laptop to the box user over the tailnet, and root in the provider's web console                                                       |
+| 2    | Operator, root, then owner                                                                                                                | `02-tailscale-lockdown.sh up`. The owner signs in to Tailscale and proves one route in: their laptop to the box user over the tailnet                                                                                                |
 | 3    | Owner, box user                                                                                                                           | Claude sign-in, and GitHub sign-in when there are repos                                                                                                                                                                              |
 | 4    | Operator, box user. On the Obsidian route, then the owner, in a box-user session on their laptop, pasting the commands the operator sends | `03-repos.sh` clones the repos and installs their dependencies. On the Obsidian route, `optional/obsidian-sync.sh` installs Obsidian's client, stops for the owner's Obsidian sign-in, then links each vault and starts its sync     |
 | 5    | Owner's laptop                                                                                                                            | `laptop/push.sh` copies the Claude Code config, the chosen connectors and the git identity. Then the copy lines for env files, folders with no remote and each vault's `.claude` folder                                              |
@@ -64,9 +64,9 @@ This is the order when I build a box for someone else. "Root" and "box user" are
 | 7    | Operator, box user                                                                                                                        | `05-remote-control.sh` starts a Remote Control server per repo and vault                                                                                                                                                             |
 | 8    | Owner, phone                                                                                                                              | Try it out, then archive each startup session. On the Obsidian route, check a note crosses both ways between the box and Obsidian on the phone                                                                                       |
 | 9    | Operator, root, with the owner's laptop                                                                                                   | `02-tailscale-lockdown.sh close`. Public SSH closes. This is the last configuration step                                                                                                                                             |
-| 10   | Operator, root                                                                                                                            | `06-handover.sh` removes the operator's key. The operator disconnects and the owner repeats one short operation from the phone                                                                                                       |
+| 10   | Operator, root, then owner                                                                                                                | `06-handover.sh` removes the operator's key. The operator disconnects and the owner repeats one short operation from the phone, then sets root's new password and tests it once in the provider's web console                        |
 
-**Building your own box,** you are both roles and the order changes: run step 9 straight after step 2, then steps 3 to 8 over Tailscale (`ssh <box user>@<box name>`), the Obsidian route's vault step and `.claude` copy included, and skip step 10 except root's new password, which you set in Netcup's "Set Root Password" form as step 10 describes. The two orders differ because of who can get back in. You are on your own tailnet, so if a connection drops after the close you open another. An operator building for someone else is not on the owner's tailnet, so after the close a dropped session is gone for good, and the rest of the call would move onto commands the owner pastes on their own laptop. So for them the close comes last, and the base build has already made public SSH key-only before any of the owner's sign-ins arrive.
+**Building your own box,** you are both roles and the order changes: run step 9 straight after step 2, then steps 3 to 8 over Tailscale (`ssh <box user>@<box name>`), the Obsidian route's vault step and `.claude` copy included, and skip step 10 except setting root's new password in Netcup's "Set Root Password" form and testing it once in the web console, as step 10 describes. The two orders differ because of who can get back in. You are on your own tailnet, so if a connection drops after the close you open another. An operator building for someone else is not on the owner's tailnet, so after the close a dropped session is gone for good, and the rest of the call would move onto commands the owner pastes on their own laptop. So for them the close comes last, and the base build has already made public SSH key-only before any of the owner's sign-ins arrive.
 
 ### 1. Base build (operator, root)
 
@@ -114,10 +114,7 @@ The checkout and `box.env` stay owned by root and not writable by the box user: 
 /opt/cloud-box/scripts/02-tailscale-lockdown.sh up
 ```
 
-The owner opens the URL it prints and signs in to their Tailscale account, then installs Tailscale on the laptop under the same account. Two proofs, now, while public SSH is still there as a way back:
-
-1. From the owner's laptop: `ssh <box user>@<box name>`, where the box name is the MagicDNS name the script printed. On a new tailnet Tailscale may print a link to approve in the browser first
-2. The owner signs in as root in Netcup's web console (Server Control Panel → Screen) with the password from the delivery email, then `exit`. On a Mac, paste into the console with Ctrl+V: Cmd+V doesn't reach it. Keep the console window in front while typing the password, since switching away part-way loses what was typed. See [Root on the box](#root-on-the-box)
+The owner opens the URL it prints and signs in to their Tailscale account, then installs Tailscale on the laptop under the same account. One proof, now, while public SSH is still there as a way back: from the owner's laptop, `ssh <box user>@<box name>`, where the box name is the MagicDNS name the script printed. On a new tailnet Tailscale may print a link to approve in the browser first.
 
 ### 3. Claude and GitHub sign-ins (owner, box user)
 
@@ -261,7 +258,7 @@ if out=$(find /opt/cloud-box \( -type l -o ! -uid 0 -o -perm /022 \) -print -qui
 
 It binds sshd to the Tailscale address, turns off root login and passwords for sshd, allows only `BOX_USER`, and sets ufw to accept only Tailscale's interface. No service on the server can be reached from the public internet. The only open port is Tailscale's, which answers nothing but your own devices. Before it changes anything it arms a revert: unless a second prompt confirms a fresh connection worked, the whole change is undone after 300 seconds. When it asks, the owner opens a new connection from their laptop (`ssh -S none <box user>@<box name>`, where `-S none` keeps SSH from reusing a connection it already has open), and the operator answers `yes` only once that has worked. If the 300 seconds run out first, the revert stops the close, mid-step or at the prompt, and reopens public SSH: run the close again. The shell then prints "[1]+ Stopped" and "Killed" for the close (in the image's language, such as "Angehalten" and "Getötet" on a German one), which is expected.
 
-### 10. Handover (operator, root)
+### 10. Handover (operator, root – then the owner)
 
 Run it in the root session that ran the close: after the close root can't sign in over SSH, and the operator isn't on the tailnet. It checks the checkout first, the same way as step 9's line:
 
@@ -273,12 +270,14 @@ It refuses until the close has been confirmed with no revert pending, and while 
 
 Then the owner sets root's new password, in Netcup's Server Control Panel, their server → Access → "Set Root Password", in the web form (a password manager works there). If the form needs the server powered off, power it off, set the password, then start it: every server comes back by itself. Until then the emailed password still opens the console.
 
-If the operator's root session was lost after the close, the owner runs it instead, as root over Tailscale SSH from their laptop: `ssh root@<box name>`.
+The owner then tests the new password once, in Netcup's web console (Server Control Panel → Screen): click into it, press Enter, type `root` and the new password, then `exit`. On a Mac, paste into the console with Ctrl+V: Cmd+V doesn't reach it. Keep the console window in front while typing the password, since switching away part-way loses what was typed. If the sign-in is refused, set the password again and repeat the test. See [Root on the box](#root-on-the-box).
+
+If the operator's root session was lost after the close, the owner runs the handover line instead, as root over Tailscale SSH from their laptop: `ssh root@<box name>`.
 
 ## The owner's steps, in one list
 
 - Before the call: with the operator's public SSH key to hand, order the server, pasting the key if Netcup asks for one at any point, and approve its advance payment with 3-D Secure. Send the operator its IP address, the root password and host key fingerprint from Netcup's delivery email, and whether and where Netcup asked for a key. The operator uses the password once, only if the key isn't already on the server. Sign up for Tailscale and install it on the laptop, check the Claude plan (and the Remote Control toggle on a Team or Enterprise plan), install the Claude app on the phone. On the Obsidian route: check the Obsidian Sync plan, install Obsidian on the phone, have the encryption password of any end-to-end encrypted vault to hand and copy each vault folder on the laptop as a backup
-- Step 2: sign in to Tailscale from the link, connect once from the laptop, then sign in as root in Netcup's web console (Screen) with the emailed password
+- Step 2: sign in to Tailscale from the link, connect once from the laptop
 - Step 3: the Claude sign-in (screen share paused) and, for repos, the GitHub device code
 - Step 4: approve the install scripts `03-repos.sh` lists under "Needs the owner", only the ones they trust
 - Step 4, on the Obsidian route: paste the commands the operator sends into a box-user session on the laptop, and type the Obsidian email, password and any 2FA code when `ob login` asks, then each end-to-end encrypted vault's password when the script asks (screen share paused for both)
@@ -286,7 +285,7 @@ If the operator's root session was lost after the close, the owner runs it inste
 - Step 6: each connector's sign-in, in their browser
 - Step 8: the checks from the phone
 - Step 9: a fresh connection from the laptop when the close asks for it
-- Step 10: one short operation from the phone, then set root's new password in Netcup's Server Control Panel (Access → "Set Root Password"), which retires the emailed one
+- Step 10: one short operation from the phone. Then set root's new password in Netcup's Server Control Panel (Access → "Set Root Password"), which retires the emailed one, and sign in once as root with the new password in Netcup's web console (Screen)
 - After the handover, nothing: when a security update needs a restart, the box restarts itself at 04:00 box time, in the time zone `01-base.sh` prints. The Remote Control servers come back on their own, and a session running at that moment ends
 
 ## Sign-ins the owner makes themselves
@@ -295,9 +294,9 @@ Tailscale, Claude, GitHub, Obsidian (with each end-to-end encrypted vault's pass
 
 ## Root on the box
 
-The owner signs in as root in the provider's web console at step 2 and again for a repair, so they need root's password. Nothing here sets it.
+The owner signs in as root in the provider's web console once at the end of the call, to test root's new password, and again for a repair, so they need root's password. Nothing here sets it.
 
-The owner sets their own at the end of the call, after the handover, in Netcup's Server Control Panel, their server → Access → "Set Root Password", in the web form (a password manager works there). If the form needs the server powered off, power it off, set the password, then start it: every server comes back by itself. Until then the emailed password still opens the console.
+The owner sets their own at the end of the call, after the handover, in Netcup's Server Control Panel, their server → Access → "Set Root Password", in the web form (a password manager works there). If the form needs the server powered off, power it off, set the password, then start it: every server comes back by itself. Until then the emailed password still opens the console. Then they sign in once with the new password in the web console, as step 10 describes.
 
 From Netcup's help pages (read 25/11/2026: [accessing your server](https://www.netcup.com/en/helpcenter/documentation/server/accessing-server), [setting a new password](https://www.netcup.com/en/helpcenter/documentation/server/access), [media](https://www.netcup.com/en/helpcenter/documentation/server/media)): for a server delivered with its default image, the email titled "Ihr vServer bei netcup ist bereit gestellt." contains the root password, and the console is the "Screen" item in the Server Control Panel. The form didn't need the server powered off when tried (06/12/2026). After an image is installed from the control panel, it shows the new root password. A key saved on the Server Control Panel's SSH Keys page can be selected when an image is installed, and goes onto the server with it (the page's help text, read 06/12/2026). Step 1 covers a server with the key and one without.
 
