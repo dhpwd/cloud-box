@@ -40,12 +40,13 @@ Owner's steps, now:
      the Tailscale admin console
   2. Install Tailscale on your laptop and sign in to the same account
   3. From the laptop, connect once:  ssh $BOX_USER@$TS_NAME
-  4. In Netcup's web console (Server Control Panel → Screen), sign in as root
-     with the password from the delivery email, then exit. The console may use a
-     German keyboard layout, so a refused password is most likely that
 
 Then 'close' – straight away if you are building your own box, or as the last
 configuration step if you are building it for someone else (see the README).
+
+Last, at the end of the setup (README step 10): set root's new password in
+Netcup's Server Control Panel (Access → "Set Root Password"), then test it once:
+sign in as root in the panel's web console (Screen), then exit.
 
 MSG
 }
