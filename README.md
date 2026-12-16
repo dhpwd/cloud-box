@@ -272,7 +272,7 @@ Then the owner sets root's new password, in Netcup's Server Control Panel, their
 
 The owner then tests the new password once, in Netcup's web console (Server Control Panel → Screen): click into it, press Enter, type `root` and the new password, then `exit`. On a Mac, paste into the console with Ctrl+V: Cmd+V doesn't reach it. Keep the console window in front while typing the password, since switching away part-way loses what was typed. If the sign-in is refused, set the password again and repeat the test. See [Root on the box](#root-on-the-box).
 
-If the operator's root session was lost after the close, the owner runs it instead, as root over Tailscale SSH from their laptop: `ssh root@<box name>`.
+If the operator's root session was lost after the close, the owner runs the handover line instead, as root over Tailscale SSH from their laptop: `ssh root@<box name>`.
 
 ## The owner's steps, in one list
 
