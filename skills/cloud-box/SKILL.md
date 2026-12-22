@@ -58,7 +58,7 @@ A new folder, or a GitHub repo cloned here, gets its own Remote Control server w
 3. Trust it once for Remote Control. If the project has a `.claude` folder or a `.mcp.json`, and you don't know that the owner wrote it, first tell them what it adds, allows and runs, and go on only if they say yes. The command waits for the question "Trust this folder? [y/N]" and answers y to that question only. It should print "Ready". If it doesn't, stop and tell the owner what it printed:
 
 ```bash
-cd ~/Workspace/<name> && s=$(mktemp) && { (for i in {1..10}; do sleep 1; if grep -aqF 'Trust this folder? [y/N]' "$s"; then printf 'y\r'; break; fi; done; sleep 12) | TERM=dumb timeout 30 script -qefc "stty rows 50 cols 200; claude remote-control --no-create-session-in-dir --spawn <spawn mode> --name <name>" "$s"; rm -f "$s"; }
+cd ~/Workspace/<name> && s=$(mktemp) && { (for i in {1..10}; do sleep 1; if tail -n 1 "$s" | grep -aqxF 'Trust this folder? [y/N] '; then printf 'y\r'; break; fi; done; sleep 12) | TERM=dumb timeout 30 script -qefc "stty rows 50 cols 200; claude remote-control --no-create-session-in-dir --spawn <spawn mode> --name <name>" "$s"; rm -f "$s"; }
 ```
 
 4. Start its server: `systemctl --user enable --now claude-rc@<name>.service`. After 20 seconds, `systemctl --user is-active claude-rc@<name>.service` prints `active` and the folder shows in the owner's Claude apps
