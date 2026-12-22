@@ -1,6 +1,6 @@
 ---
 name: cloud-box
-description: Use when a task needs admin rights you don't have (sudo, apt, a file under /etc) or a command has to run as root, before restarting a Remote Control server or Obsidian sync, when a vault's notes aren't syncing, when starting a new project, adding a repo or vault or installing a tool, or when asked how this box (the owner's cloud server) is set up, what you can't do on it or what can be changed on it.
+description: Use when a task needs admin rights you don't have (sudo, apt, a file under /etc) or a command has to run as root, before restarting a Remote Control server or Obsidian sync, when a vault's notes aren't syncing, when the owner says new sessions don't start or the Claude app says the computer isn't connected, when starting a new project, adding a repo or vault or installing a tool, or when asked how this box (the owner's cloud server) is set up, what you can't do on it or what can be changed on it.
 ---
 
 # The cloud box
@@ -19,6 +19,7 @@ Read these before giving the owner any command, and write every command with the
 - You run as `<box user>`, an account with no password and no `sudo`, on purpose: no session can give itself admin rights. Don't look for a way round it: ask the owner (below)
 - Work lives in `~/Workspace/<dir>`: repos cloned from GitHub, and Obsidian vaults kept in two-way sync with the owner's Obsidian Sync. A folder you add there takes a plain name: letters, digits, `.`, `_` and `-`, not `.` and with no `..`
 - A folder with a Remote Control server has the systemd user unit `claude-rc@<dir>.service`, which is how the owner starts and continues sessions in it from the Claude apps. `systemctl --user list-units 'claude-rc@*'` lists them. A synced vault also has `obsidian-sync@<dir>.service`
+- Once an hour, `claude-rc-idle.timer` ends the longest-idle sessions beyond the 10 used most recently across the box, or beyond one fewer than `RC_CAPACITY` when that is 10 or less. An ended session stays in the owner's app. A message starts it again, and opening it there can too. A schedule set inside a session, such as a `/loop`, stops if that session is ended: when you set one, tell the owner so. It ends none on a server running with `--spawn worktree`: there, the owner archives finished sessions in the app
 - The build's checkout, with its scripts and their settings file `box.env`, is `/opt/cloud-box` unless the owner put it elsewhere, in which case use that path wherever the steps below say `/opt/cloud-box`. Root owns it: you can read it but not change it
 
 ## Without root
@@ -48,6 +49,15 @@ journalctl --user -u claude-rc@<dir>.service -n 50 --no-pager
   ```
 
   `Connection successful` means it's syncing. `Failed to authenticate: <reason>` means it isn't. If the reason names the Obsidian Sync subscription, the owner renews it in Obsidian's account settings. If it says "Vault not found", the remote vault was deleted or renamed: tell the owner. Otherwise Obsidian refused the box's sign-in, and the owner signs in again in their own box-user session (as under "What needs the owner"), one command at a time: `env -u OBSIDIAN_AUTH_TOKEN ob logout`, `env -u OBSIDIAN_AUTH_TOKEN ob login`, where they type their Obsidian email, password and any 2FA code, then `/opt/cloud-box/optional/obsidian-sync.sh`, which restarts every sync that started before the new sign-in. Then run the check again. If it prints nothing, the sync hasn't connected yet this run: wait a minute and run it again, and if it still prints nothing, show the owner `journalctl --user -u obsidian-sync@<dir>.service -n 30 --no-pager`
+
+## When new sessions don't start
+
+A server at its limit of open sessions leaves a new one waiting and says nothing, and the app can say the computer isn't connected. For the folder the owner is trying to use:
+
+1. `systemctl --user is-active claude-rc@<dir>.service`. If it doesn't print `active`, the server is down, not full: read its log as under "Without root" and skip the steps below
+2. `pgrep -fc -P "$(systemctl --user show -p MainPID --value claude-rc@<dir>.service)" -- '[-]-session-id cse_'` counts that server's open sessions. It takes 32, or `RC_CAPACITY` if `box.env` sets it
+3. `ps -ww -o args= -p "$(systemctl --user show -p MainPID --value claude-rc@<dir>.service)"` prints how that server was started. With `--spawn worktree`, go to step 4: the hourly check ends nothing there. Otherwise `systemctl --user start claude-rc-idle.service` runs the check now. `journalctl --user -t end-idle-sessions.sh -n 20 --no-pager` shows, with times, what each check ended and, if it was still over the number it keeps, how many were open. A check with nothing to end adds no line
+4. If the server is still full, ask the owner which sessions to archive in the app. Any the check left are working, waiting for an answer or were used in the last hour
 
 ## A new project in the Claude apps
 
@@ -120,6 +130,7 @@ If the server can't be reached at all, the owner signs in as root in the provide
 
 - Change the firewall (`ufw`), SSH's settings (`/etc/ssh`), Tailscale (`tailscale up`, `down` or `logout`) or the scripts in `/opt/cloud-box`, or ask the owner to. Each can lock the owner out of their own server
 - Stop or disable a `claude-rc@` server unless the owner asks to remove that folder: they lose the way in to it from the Claude apps
+- End a session's process yourself: the timer picks only ones that are safe to end, and Ctrl+C or SIGINT archives the session, which then takes no more messages
 - Run `ob logout` or `ob sync-unlink`: either stops a vault syncing until the owner signs in again
 - Copy a whole vault folder into place: Obsidian Sync carries the notes, and a copy over a synced folder can overwrite newer ones
 - Move, rename or delete a vault's folder under `~/Workspace`, or recreate one that has gone missing, even by writing a note there: a sync that starts on an emptied or part-filled folder deletes the notes missing from it from the remote vault, the owner's phone and their laptop. Tell the owner about a missing one: their run of `optional/obsidian-sync.sh` names the recovery

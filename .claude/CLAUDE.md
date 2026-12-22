@@ -37,3 +37,4 @@ Bash scripts that build a Debian 13 server into a box whose Claude Code sessions
 
 - `README.md` – the build order, inputs and what each script does. Read the section for a script before changing it
 - `docs/claude-code-trust.md` – how Claude Code asks to trust a folder, and the live check for the box skill's trust command. Read it before changing that command or the trust step
+- `docs/claude-code-sessions.md` – how a Remote Control server's sessions run and end, and the live check for `scripts/end-idle-sessions.sh`. Read it before changing or running that script

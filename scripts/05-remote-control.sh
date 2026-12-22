@@ -17,6 +17,10 @@
 # Under systemd the server has no terminal, so it can't ask its first-run
 # questions (trust, the one-time confirmation, the spawn mode) and exits
 # instead. The trust step answers the first two, and --spawn is always passed.
+#
+# It also installs claude-rc-idle.timer, which runs end-idle-sessions.sh once an
+# hour, so sessions left open can't fill a server's limit. That script leaves
+# the sessions of a worktree-mode server alone.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -76,7 +80,31 @@ StandardOutput=null
 WantedBy=default.target
 UNIT
 } >"$units/claude-rc@.service"
+
+# How many sessions the hourly check leaves running, across all the servers.
+# Under RC_CAPACITY, so a server always has a free slot.
+keep=10
+if [ -n "$RC_CAPACITY" ] && [ "$RC_CAPACITY" -le "$keep" ]; then keep=$((RC_CAPACITY - 1)); fi
+cat >"$units/claude-rc-idle.service" <<UNIT
+[Unit]
+Description=End the longest-idle Remote Control sessions beyond the $keep used most recently
+
+[Service]
+Type=oneshot
+ExecStart="$CLOUD_BOX_DIR/scripts/end-idle-sessions.sh" $keep
+UNIT
+cat >"$units/claude-rc-idle.timer" <<'UNIT'
+[Unit]
+Description=End idle Remote Control sessions every hour
+
+[Timer]
+OnCalendar=hourly
+
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl --user daemon-reload
+systemctl --user enable --quiet --now claude-rc-idle.timer
 
 # The command line the unit's ExecStart gives a server in <dir>.
 server_args() { # dir
