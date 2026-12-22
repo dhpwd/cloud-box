@@ -306,7 +306,7 @@ Every Remote Control server opens one session in its repo or vault the first tim
 
 Sessions left open don't pile up. Once an hour the box ends the longest-idle ones until the 10 used most recently are left, across all its servers. It leaves alone any that is working or was used in the last hour, and ends one waiting for your answer only after a day. An ended session stays in the app, and a message brings it back in a few seconds with its conversation. Two things don't come back: a question it was waiting on, so ask it to put the question again, and a schedule set inside the session, such as a `/loop`, which stops. This keeps each server under its limit of open sessions, where a new one waits and nothing says why.
 
-With `RC_SPAWN=worktree` the box ends none, because it isn't known whether a session's worktree keeps all its files when the session is ended this way. Archive finished sessions in the app, so a server doesn't reach its limit.
+The box ends none on a server running with `RC_SPAWN=worktree`, because it isn't known whether a session's worktree keeps all its files when the session is ended this way. Archive finished sessions there in the app, so the server doesn't reach its limit.
 
 `RC_CAPACITY` caps how many sessions one repo's server runs at once. With a cap of 10 or less, the box keeps one fewer than the cap. Change it in `box.env` and run `05-remote-control.sh` again, which restarts the servers.
 

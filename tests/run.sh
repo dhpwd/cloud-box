@@ -1000,11 +1000,15 @@ session next idle 100 101
 expect_sessions "end-idle-sessions.sh leaves a session whose status or time changed after it was listed, and ends the next" \
   "ended session_next, idle for 100 minutes" "used working" 2
 
+# One is first in the list, and the other is working, so never up for ending.
 sessions_reset
-session closed idle 300 101
-session_then closed 'rm "$s"; kill "${!#}"'
+for s in "closed idle 300" "working busy 1"; do
+  # shellcheck disable=SC2086 # name, status and minutes
+  session $s 101
+  session_then "${s%% *}" 'rm "$s"; kill "${!#}"; for _ in {1..500}; do kill -0 "${!#}" 2>/dev/null || break; /usr/bin/sleep 0.01; done'
+done
 session next idle 100 101
-expect_sessions "end-idle-sessions.sh ends no other session in place of one that closed by itself after it was listed" "" "next" 1
+expect_sessions "end-idle-sessions.sh ends no other session in place of ones that closed by themselves after they were listed" "" "next" 1
 sessions_reset
 
 # ---- optional/obsidian-sync.sh -----------------------------------------------

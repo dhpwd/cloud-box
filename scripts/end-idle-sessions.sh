@@ -60,28 +60,40 @@ sessions=$(
     echo "$row"
   done | sort -n
 )
-open=$(grep -c . <<<"$sessions" || true)
+
+# Sets open to how many of those sessions are running now, less the ones this
+# run ended. Counted again before each signal, so when one closes by itself
+# meanwhile, no other is ended in its place.
+ended=' '
+count_open() {
+  local pid
+  open=0
+  while read -r _ pid _; do
+    if [[ $ended != *" $pid "* ]] && kill -0 "$pid" 2>/dev/null; then open=$((open + 1)); fi
+  done <<<"$sessions"
+}
 
 end_longest() { # status minutes
-  local since pid status id idle file
+  local since pid status id idle
   while read -r since pid status id; do
+    count_open
     [ "$open" -gt "$keep" ] || return 0
     [ "$status" = "$1" ] || continue
     idle=$(((now - since) / 60000))
     [ "$idle" -ge "$2" ] || continue
-    file="$HOME/.claude/sessions/$pid.json"
     if [ -n "$dry" ]; then
       echo "would end $id, $status for $idle minutes"
-    elif [ -e "$file" ]; then
+    else
       # It may have been used since the rows were read, and ending a session at
       # work loses its turn.
-      [ "$(session_row "$file")" = "$since $pid $status $id" ] || continue
-      if kill -TERM "$pid" 2>/dev/null; then echo "ended $id, $status for $idle minutes"; fi
+      [ "$(session_row "$HOME/.claude/sessions/$pid.json")" = "$since $pid $status $id" ] || continue
+      kill -TERM "$pid" 2>/dev/null || continue
+      echo "ended $id, $status for $idle minutes"
     fi
-    # One whose file or process has gone closed by itself, so it counts too.
-    open=$((open - 1))
+    ended+="$pid "
   done <<<"$sessions"
 }
 end_longest idle "$idle_minutes"
 end_longest waiting "$waiting_minutes"
+count_open
 [ "$open" -le "$keep" ] || echo "$open still open, over $keep: the rest are working, or were used too recently to end"

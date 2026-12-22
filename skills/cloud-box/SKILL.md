@@ -19,7 +19,7 @@ Read these before giving the owner any command, and write every command with the
 - You run as `<box user>`, an account with no password and no `sudo`, on purpose: no session can give itself admin rights. Don't look for a way round it: ask the owner (below)
 - Work lives in `~/Workspace/<dir>`: repos cloned from GitHub, and Obsidian vaults kept in two-way sync with the owner's Obsidian Sync. A folder you add there takes a plain name: letters, digits, `.`, `_` and `-`, not `.` and with no `..`
 - A folder with a Remote Control server has the systemd user unit `claude-rc@<dir>.service`, which is how the owner starts and continues sessions in it from the Claude apps. `systemctl --user list-units 'claude-rc@*'` lists them. A synced vault also has `obsidian-sync@<dir>.service`
-- Once an hour, `claude-rc-idle.timer` ends the longest-idle sessions beyond the 10 used most recently across the box, or beyond one fewer than `RC_CAPACITY` when that is 10 or less. An ended session stays in the owner's app and comes back with its next message. A schedule set inside a session, such as a `/loop`, stops if that session is ended: when you set one, tell the owner so. If `<spawn mode>` is `worktree`, it ends none, and the owner archives finished sessions in the app
+- Once an hour, `claude-rc-idle.timer` ends the longest-idle sessions beyond the 10 used most recently across the box, or beyond one fewer than `RC_CAPACITY` when that is 10 or less. An ended session stays in the owner's app and comes back with its next message. A schedule set inside a session, such as a `/loop`, stops if that session is ended: when you set one, tell the owner so. It ends none on a server running with `--spawn worktree`: there, the owner archives finished sessions in the app
 - The build's checkout, with its scripts and their settings file `box.env`, is `/opt/cloud-box` unless the owner put it elsewhere, in which case use that path wherever the steps below say `/opt/cloud-box`. Root owns it: you can read it but not change it
 
 ## Without root
@@ -56,7 +56,7 @@ A server at its limit of open sessions leaves a new one waiting and says nothing
 
 1. `systemctl --user is-active claude-rc@<dir>.service`. If it doesn't print `active`, the server is down, not full: read its log as under "Without root" and skip the steps below
 2. `pgrep -fc -P "$(systemctl --user show -p MainPID --value claude-rc@<dir>.service)" -- '[-]-session-id cse_'` counts that server's open sessions. It takes 32, or `RC_CAPACITY` if `box.env` sets it
-3. If `<spawn mode>` is `worktree`, go to step 4: the hourly check ends nothing there. Otherwise `systemctl --user start claude-rc-idle.service` runs the check now. `journalctl --user -u claude-rc-idle.service -n 20 --no-pager -o cat` shows what it ended and, if it is still over the number it keeps, how many are open
+3. `ps -ww -o args= -p "$(systemctl --user show -p MainPID --value claude-rc@<dir>.service)"` prints how that server was started. With `--spawn worktree`, go to step 4: the hourly check ends nothing there. Otherwise `systemctl --user start claude-rc-idle.service` runs the check now. `journalctl --user -u claude-rc-idle.service -n 20 --no-pager -o cat` shows what it ended and, if it is still over the number it keeps, how many are open
 4. If the server is still full, ask the owner which sessions to archive in the app. Any the check left are working, waiting for an answer or were used in the last hour
 
 ## A new project in the Claude apps
