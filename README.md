@@ -34,7 +34,7 @@ A step on the owner's laptop is run by the owner. When I build a box for you, I 
 
 ## The inputs
 
-Everything that differs between owners lives in one file, `box.env` at the repo root, which every script reads. Copy `box.env.example` and fill it in. An environment variable of the same name wins over the file, even an empty one. The file holds no secret, and git ignores it.
+Everything that differs between owners lives in one file, `box.env` at the repo root, which the scripts read. Copy `box.env.example` and fill it in. An environment variable of the same name wins over the file, even an empty one. The file holds no secret, and git ignores it.
 
 | Input             | Required                    | What it is                                                                                                                                                                                                                                                                                                                                                                        |
 | ----------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -306,6 +306,8 @@ Every Remote Control server opens one session in its repo or vault the first tim
 
 Sessions left open don't pile up. Once an hour the box ends the longest-idle ones until the 10 used most recently are left, across all its servers. It leaves alone any that is working or was used in the last hour, and ends one waiting for your answer only after a day. An ended session stays in the app, and a message brings it back in a few seconds with its conversation. Two things don't come back: a question it was waiting on, so ask it to put the question again, and a schedule set inside the session, such as a `/loop`, which stops. This keeps each server under its limit of open sessions, where a new one waits and nothing says why.
 
+With `RC_SPAWN=worktree` the box ends none, because it isn't known whether a session's worktree keeps all its files when the session is ended this way. Archive finished sessions in the app, so a server doesn't reach its limit.
+
 `RC_CAPACITY` caps how many sessions one repo's server runs at once. With a cap of 10 or less, the box keeps one fewer than the cap. Change it in `box.env` and run `05-remote-control.sh` again, which restarts the servers.
 
 ## Adding a repo or a vault later
@@ -376,7 +378,7 @@ runuser -l <box user> -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) /opt/cloud-box/scri
 | `scripts/02-tailscale-lockdown.sh close` | root                                         | the owner's laptop connected over the tailnet            |
 | `scripts/06-handover.sh`                 | root                                         | a confirmed close                                        |
 
-`scripts/lib.sh` is sourced by the others, except `end-idle-sessions.sh`: it reads and checks the inputs. `skills/cloud-box/SKILL.md` is the box skill, which `05-remote-control.sh` installs for the box user on every run, replacing one of the same name. Its first-vault steps source `lib.sh` as the box user and call `read_inputs` to check a new `VAULTS` value, so `read_inputs` must change nothing on the box. `tests/run.sh` tests the checks, the laptop script, the vault script, the ending of idle sessions and the key and lockdown handling without root, network or a server.
+`scripts/lib.sh` is sourced by the scripts that use the inputs, so not by `end-idle-sessions.sh`: it reads and checks them. `skills/cloud-box/SKILL.md` is the box skill, which `05-remote-control.sh` installs for the box user on every run, replacing one of the same name. Its first-vault steps source `lib.sh` as the box user and call `read_inputs` to check a new `VAULTS` value, so `read_inputs` must change nothing on the box. `tests/run.sh` tests the checks, the laptop script, the vault script, the ending of idle sessions and the key and lockdown handling without root, network or a server.
 
 ## Optional scripts
 

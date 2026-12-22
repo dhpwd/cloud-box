@@ -185,13 +185,13 @@ case " $* " in
     done ;;
 esac'
 # A process's arguments are $STUB_DIR/ps/<pid>, or STUB_PS_ARGS, and its
-# parent is in <pid>.ppid, given only while the process runs. A <pid>.then file
-# there becomes the session file of that process when ps is first asked about
-# it.
-stub ps 'f="$STUB_DIR/ps/${!#}"
-[ ! -f "$f.then" ] || mv "$f.then" "$HOME/.claude/sessions/${!#}.json"
+# parent is in <pid>.ppid, given only while the process runs. Once that has been
+# given, the lines in <pid>.then there run, with $s set to its session file.
+stub ps 'f="$STUB_DIR/ps/${!#}" s="$HOME/.claude/sessions/${!#}.json"
 case " $* " in
-  *" ppid= "*) kill -0 "${!#}" 2>/dev/null && cat "$f.ppid" ;;
+  *" ppid= "*) kill -0 "${!#}" 2>/dev/null || exit 1
+    cat "$f.ppid"
+    [ ! -f "$f.then" ] || . "$f.then" ;;
   *" -ww "*) if [ -f "$f" ]; then cat "$f"; else printf "%s\n" "${STUB_PS_ARGS:-}"; fi ;;
   *) printf "%s\n" "${STUB_PS_ARGS:0:40}" ;;
 esac'
@@ -916,21 +916,20 @@ sessions_reset() {
   unit_args 101 "claude remote-control --spawn same-dir --name app --settings $T/home/.config/claude-rc/app.json"
   unit_args 102 "claude remote-control --spawn same-dir --name docs"
   unit_args 103 "claude remote-control --spawn same-dir --name docs-old"
-  unit_args 104 "tmux new -A -s agents"
-}
-session_file() { # name, status, minutes since the status changed
-  jq -n --argjson pid "${session_pid[$1]}" --arg status "$2" --argjson at "$((($(date +%s) - $3 * 60) * 1000))" --arg id "session_$1" \
-    '{pid: $pid, status: $status, statusUpdatedAt: $at, bridgeSessionId: $id}'
+  unit_args 104 "tmux new -d claude remote-control --spawn same-dir --name app"
+  unit_args 105 "claude remote-control --spawn worktree --name app"
+  unit_args 106 "claude remote-control --continue --name app"
 }
 session() { # name, status, minutes since the status changed, its parent's pid
   sleep 300 >/dev/null 2>&1 &
   session_pid[$1]=$!
   disown "$!"
-  session_file "$1" "$2" "$3" >"$T/home/.claude/sessions/${session_pid[$1]}.json"
+  jq -n --argjson pid "$!" --arg status "$2" --argjson at "$((($(date +%s) - $3 * 60) * 1000))" --arg id "session_$1" \
+    '{pid: $pid, status: $status, statusUpdatedAt: $at, bridgeSessionId: $id}' >"$T/home/.claude/sessions/$!.json"
   printf '%7s\n' "$4" >"$T/ps/${session_pid[$1]}.ppid"
 }
-session_then() { # name, status, minutes: what its file says once the script has listed it
-  session_file "$1" "$2" "$3" >"$T/ps/${session_pid[$1]}.then"
+session_then() { # name, what happens to it once the script has listed it
+  printf '%s\n' "$2" >"$T/ps/${session_pid[$1]}.then"
 }
 # Passes only if the script exits 0, prints exactly this and leaves exactly
 # these sessions running.
@@ -977,10 +976,12 @@ expect_sessions "end-idle-sessions.sh ends an idle session before one that has w
 expect_sessions "end-idle-sessions.sh ends a session waiting for an answer after 25 hours, not after 23" \
   $'ended session_day, waiting for 1500 minutes\n1 still open, over 0: the rest are working, or were used too recently to end' "hours" 0
 
-sessions_reset
-session served idle 120 101
-session terminal idle 5000 104
-expect_sessions "end-idle-sessions.sh neither counts nor ends a session whose parent isn't a Remote Control server" "" "served terminal" 1
+for p in "104:a terminal" "105:a server started with --spawn worktree" "106:a server started without --spawn"; do
+  sessions_reset
+  session served idle 120 101
+  session other idle 5000 "${p%%:*}"
+  expect_sessions "end-idle-sessions.sh neither counts nor ends a session whose parent is ${p#*:}" "" "other served" 1
+done
 
 sessions_reset
 session app idle 500 101
@@ -989,16 +990,21 @@ session docsold idle 600 103
 expect_sessions "end-idle-sessions.sh --server looks only at the sessions of the server with exactly that name" \
   "ended session_docs, idle for 400 minutes" "app docsold" 0 --server docs
 
-# Both changed since they were listed: one was used and is idle again, the other
-# has only a new status.
+# One has only a new time, by a millisecond, and the other only a new status.
 sessions_reset
 session used idle 300 101
-session_then used idle 0
+session_then used 'jq ".statusUpdatedAt += 1" "$s" >"$s.new" && mv "$s.new" "$s"'
 session working idle 200 101
-session_then working busy 200
+session_then working 'jq ".status = \"busy\"" "$s" >"$s.new" && mv "$s.new" "$s"'
 session next idle 100 101
 expect_sessions "end-idle-sessions.sh leaves a session whose status or time changed after it was listed, and ends the next" \
   "ended session_next, idle for 100 minutes" "used working" 2
+
+sessions_reset
+session closed idle 300 101
+session_then closed 'rm "$s"; kill "${!#}"'
+session next idle 100 101
+expect_sessions "end-idle-sessions.sh ends no other session in place of one that closed by itself after it was listed" "" "next" 1
 sessions_reset
 
 # ---- optional/obsidian-sync.sh -----------------------------------------------

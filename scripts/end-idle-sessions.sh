@@ -11,9 +11,8 @@
 # with --name <name>. IDLE_MINUTES (60) and WAITING_MINUTES (1440) in the
 # environment set how long a session is left idle, or waiting for an answer.
 #
-# SIGTERM leaves the session in the owner's app, and its next message starts it
-# again. SIGINT would archive it. docs/claude-code-sessions.md has what this
-# relies on.
+# It leaves alone every session of a server started without --spawn same-dir.
+# docs/claude-code-sessions.md has why, and what else this relies on.
 set -euo pipefail
 
 usage() {
@@ -40,24 +39,23 @@ done
 # Ending a session that waits on the owner drops its question, so that takes longer.
 idle_minutes=${IDLE_MINUTES:-60}
 waiting_minutes=${WAITING_MINUTES:-1440}
-now=$(date +%s)
+now=$(date +%s%3N)
 
-# "<last change, epoch s> <pid> <status> <session>" from Claude Code's own file
-# for a running session. Fails on one with no status, time or Remote Control
-# session.
+# "<last change, epoch ms> <pid> <status> <session>" from Claude Code's own file
+# for a running session. Fails on one with no time or no Remote Control session.
 session_row() { # file
-  jq -er 'select(.statusUpdatedAt and .bridgeSessionId) | "\(.statusUpdatedAt / 1000 | floor) \(.pid) \(.status) \(.bridgeSessionId)"' "$1" 2>/dev/null
+  jq -er 'select(.statusUpdatedAt and .bridgeSessionId) | "\(.statusUpdatedAt) \(.pid) \(.status) \(.bridgeSessionId)"' "$1" 2>/dev/null
 }
 
 # A row for each session, longest idle first. A session counts only if its
-# parent is a Remote Control server.
+# parent is a Remote Control server in same-dir mode.
 sessions=$(
   for f in "$HOME"/.claude/sessions/*.json; do
     row=$(session_row "$f") || continue
     read -r _ pid _ <<<"$row"
     parent=$(ps -o ppid= -p "$pid" 2>/dev/null) || continue
     args=$(ps -ww -o args= -p "${parent// /}" 2>/dev/null) || continue
-    [[ $args == "claude remote-control "* ]] || continue
+    [[ "$args " == "claude remote-control"*" --spawn same-dir "* ]] || continue
     [ -z "$server" ] || [[ "$args " == *" --name $server "* ]] || continue
     echo "$row"
   done | sort -n
@@ -65,20 +63,22 @@ sessions=$(
 open=$(grep -c . <<<"$sessions" || true)
 
 end_longest() { # status minutes
-  local since pid status id
+  local since pid status id idle file
   while read -r since pid status id; do
     [ "$open" -gt "$keep" ] || return 0
     [ "$status" = "$1" ] || continue
-    [ $((now - since)) -ge $(($2 * 60)) ] || continue
+    idle=$(((now - since) / 60000))
+    [ "$idle" -ge "$2" ] || continue
+    file="$HOME/.claude/sessions/$pid.json"
     if [ -n "$dry" ]; then
-      echo "would end $id, $status for $(((now - since) / 60)) minutes"
-    else
+      echo "would end $id, $status for $idle minutes"
+    elif [ -e "$file" ]; then
       # It may have been used since the rows were read, and ending a session at
       # work loses its turn.
-      [ "$(session_row "$HOME/.claude/sessions/$pid.json")" = "$since $pid $status $id" ] || continue
-      kill -TERM "$pid" 2>/dev/null || continue
-      echo "ended $id, $status for $(((now - since) / 60)) minutes"
+      [ "$(session_row "$file")" = "$since $pid $status $id" ] || continue
+      if kill -TERM "$pid" 2>/dev/null; then echo "ended $id, $status for $idle minutes"; fi
     fi
+    # One whose file or process has gone closed by itself, so it counts too.
     open=$((open - 1))
   done <<<"$sessions"
 }

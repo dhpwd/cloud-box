@@ -19,7 +19,8 @@
 # instead. The trust step answers the first two, and --spawn is always passed.
 #
 # It also installs claude-rc-idle.timer, which runs end-idle-sessions.sh once an
-# hour, so sessions left open can't fill a server's limit.
+# hour, so sessions left open can't fill a server's limit. In worktree mode that
+# script ends none.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"

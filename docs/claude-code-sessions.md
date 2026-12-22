@@ -9,12 +9,19 @@ How a `claude remote-control` server runs its sessions and what happens when one
 
 ## What ending one does
 
+Tested on servers in `same-dir` mode:
+
 - **SIGTERM while idle:** its connector processes go too. The session stays unarchived, and its next message starts it again in 4 to 8 seconds with its conversation, also after its server has restarted. Tested up to 61 minutes after it ended
 - **SIGTERM mid-turn:** the turn is lost. The session starts again at its next message
 - **SIGTERM while waiting for the user's answer:** the question is lost, and Claude takes the answer as an ordinary message. The earlier conversation is kept
 - **SIGINT:** the server archives the session and refuses later messages to it ("not active")
 
 A schedule set inside a session (`CronCreate`) is gone when the session comes back, though Claude Code's docs say a resume restores it.
+
+The script leaves two kinds of server alone:
+
+- **`--spawn worktree`:** each session opened from the app has its own git worktree. Whether the server keeps that worktree, and the files git ignores in it, after its session gets SIGTERM is untested. Claude Code's changelog lists fixes for worktrees removed when a session crashed and for ignored files deleted when a server stopped
+- **`--continue`, `--session-id` or `--spawn session`:** the server exits when its one session ends (Claude Code's Remote Control docs), so a message can't start that session again
 
 ## The session file
 
@@ -24,13 +31,11 @@ A running session keeps `~/.claude/sessions/<pid>.json`. The script reads:
 - `statusUpdatedAt`: when the status last changed, in milliseconds. A session never used has one too
 - `bridgeSessionId`: the session's Remote Control ID
 
-A session started in a terminal also has a `bridgeSessionId` once Remote Control is on in it, so the script counts a session only if its parent process is a `claude remote-control` server. It skips a file without these fields, so if a later version drops them it ends nothing.
-
-The script reads the file again just before it signals, because a session can be used after the list was made.
+A session started in a terminal also has a `bridgeSessionId` once Remote Control is on in it, so the script counts a session only if its parent process is a `claude remote-control` server started with `--spawn same-dir`. It never ends a session whose file lacks one of these fields, so if a later version drops one it ends nothing.
 
 ## Checking a change to the script
 
-`tests/run.sh` covers which sessions it picks, with `sleep` processes standing in for them. To check a real one, start a server with a `--name` of its own in a scratch folder, then run the script on it as a systemd user service, as the timer does:
+`tests/run.sh` covers which sessions it picks, with `sleep` processes standing in for them. To check a real one, start a server with `--spawn same-dir` and a `--name` of its own in a scratch folder, then run the script on it as a systemd user service, as the timer does:
 
 ```bash
 systemd-run --user --wait --collect --quiet --unit=end-idle-check -E IDLE_MINUTES=0 <checkout>/scripts/end-idle-sessions.sh 0 --server <name>
