@@ -11,17 +11,27 @@ How a `claude remote-control` server runs its sessions and what happens when one
 
 Tested on servers in `same-dir` mode:
 
-- **SIGTERM while idle:** its connector processes go too. The session stays unarchived, and its next message starts it again in 4 to 8 seconds with its conversation, also after its server has restarted. Tested up to 61 minutes after it ended
-- **SIGTERM mid-turn:** the turn is lost. The session starts again at its next message
+- **SIGTERM while idle:** its connector processes go too. The session stays unarchived. A message starts it again in 4 to 8 seconds with its conversation, also after its server has restarted. Opening it in the app can start it too
+- **SIGTERM mid-turn:** the turn is lost, and the session doesn't start again by itself
 - **SIGTERM while waiting for the user's answer:** the question is lost, and Claude takes the answer as an ordinary message. The earlier conversation is kept
 - **SIGINT:** the server archives the session and refuses later messages to it ("not active")
+
+Seen from the Claude apps on 22/12/2026, with one session ended three times (times in GMT):
+
+- **Ended 17:27:30, started 20:33:11:** it started when it was opened. The first message came at 20:35:48. The phone showed no notice. The desktop app showed one about sending a message to start it again, which went away by itself
+- **Ended 20:36:05, started 20:37:33, with the conversation still open on the phone:** a message followed at 20:37:43, so something in the app started it first
+- **Ended 20:38:23, started 20:39:22, after leaving the conversation:** the message was sent in the same second (`promptedAt` in the session file), so the message started it, not opening the conversation. The phone showed the earlier messages and no notice
+
+So a message starts it, and the app sometimes starts it sooner. What decides that isn't known. Each message was answered within 5 seconds, and the conversation was kept.
+
+A session that starts again counts as just used, because its file gets a new `statusUpdatedAt`. So the hourly check leaves it for at least an hour, even if it was only opened. After that it can be ended again.
 
 A schedule set inside a session (`CronCreate`) is gone when the session comes back, though Claude Code's docs say a resume restores it.
 
 The script leaves two kinds of server alone:
 
 - **`--spawn worktree`:** each session opened from the app has its own git worktree. Whether the server keeps that worktree, and the files git ignores in it, after its session gets SIGTERM is untested. Claude Code's changelog lists fixes for worktrees removed when a session crashed and for ignored files deleted when a server stopped
-- **`--continue`, `--session-id` or `--spawn session`:** the server exits when its one session ends (Claude Code's Remote Control docs), so a message can't start that session again
+- **`--continue`, `--session-id` or `--spawn session`:** the server exits when its one session ends (Claude Code's Remote Control docs), so nothing in the app can start that session again
 
 ## The session file
 
