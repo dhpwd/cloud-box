@@ -47,7 +47,7 @@ Everything that differs between owners lives in one file, `box.env` at the repo 
 | `RC_CAPACITY`     | no                          | The most sessions one repo's server runs at once. Unset leaves Claude Code's own default, 32                                                                                                                                                                                                                                                                                      |
 | `BOX_HOSTNAME`    | no                          | The box's hostname, which becomes its Tailscale name and the name the Claude apps show for it. Default: `cloud-box`. Lower-case letters, digits and hyphens. `01-base.sh` sets it and Tailscale takes it at step 2, so set it before step 1. Changed before step 2, run `01-base.sh` again. Changed later, run `01-base.sh` again, then `tailscale set --hostname=<name>` as root |
 
-Every script on the box except `end-idle-sessions.sh`, which needs none, checks the inputs before it does anything and stops, naming the input, if one is missing or wrong.
+Every script on the box that uses the inputs checks them before it does anything and stops, naming the input, if one is missing or wrong. `end-idle-sessions.sh` uses none.
 
 ## Order of operations
 

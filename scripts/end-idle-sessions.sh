@@ -8,7 +8,8 @@
 #   end-idle-sessions.sh <keep> [--dry-run] [--server <name>]
 #
 # --dry-run prints what it would end. --server looks only at the server started
-# with --name <name>.
+# with --name <name>. IDLE_MINUTES (60) and WAITING_MINUTES (1440) in the
+# environment set how long a session is left idle, or waiting for an answer.
 #
 # SIGTERM leaves the session in the owner's app, and its next message starts it
 # again. SIGINT would archive it. docs/claude-code-sessions.md has what this

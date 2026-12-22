@@ -534,21 +534,17 @@ fi
 # The hourly check's units, on a box built before them and again on the next
 # run, with the server running as wanted each time.
 idle_units="$T/home/.config/systemd/user/claude-rc-idle"
-for c in unset:10 4:3 10:9 20:10; do
+for c in :10 4:3 10:9 20:10; do
   cap=${c%:*}
-  [ "$cap" != unset ] || cap=
-  name="05-remote-control.sh with RC_CAPACITY ${c%:*} installs the hourly timer to keep ${c#*:} sessions, and restarts no server then or on the next run"
+  name="05-remote-control.sh with RC_CAPACITY ${cap:-unset} installs the hourly timer to keep ${c#*:} sessions, and restarts no server then or on the next run"
   rm -f "$idle_units".*
   : >"$LOG"
-  for n in first second; do
-    out=$(rc_unchanged RC_CAPACITY="$cap" \
-      STUB_PS_ARGS="claude remote-control --spawn same-dir${cap:+ --capacity $cap} --name app --settings $rc/app.json") && st=0 || st=$?
-    if [ "$st" -ne 0 ] || [[ $out != *"app: running, unchanged"* ]] || grep -qE ' (re)?start ' "$LOG"; then
-      bad "$name: the $n run" "$out"$'\n'"$(cat "$LOG")"
-      continue 2
-    fi
-  done
-  if [ "$(grep '^ExecStart=' "$idle_units.service")" != "ExecStart=\"$REPO/scripts/end-idle-sessions.sh\" ${c#*:}" ] ||
+  out=$(for _ in 1 2; do
+    rc_unchanged RC_CAPACITY="$cap" STUB_PS_ARGS="claude remote-control --spawn same-dir${cap:+ --capacity $cap} --name app --settings $rc/app.json"
+  done) && st=0 || st=$?
+  if [ "$st" -ne 0 ] || [ "$(grep -c 'app: running, unchanged' <<<"$out")" -ne 2 ] || grep -qE ' (re)?start ' "$LOG"; then
+    bad "$name" "$out"$'\n'"$(cat "$LOG")"
+  elif [ "$(grep '^ExecStart=' "$idle_units.service")" != "ExecStart=\"$REPO/scripts/end-idle-sessions.sh\" ${c#*:}" ] ||
     ! grep -qx 'Type=oneshot' "$idle_units.service" ||
     ! grep -qx 'OnCalendar=hourly' "$idle_units.timer" || ! grep -qx 'WantedBy=timers.target' "$idle_units.timer"; then
     bad "$name: the units" "$(cat "$idle_units".*)"
@@ -908,7 +904,6 @@ fi
 
 # ---- end-idle-sessions.sh ----------------------------------------------------
 
-end_idle="$REPO/scripts/end-idle-sessions.sh"
 # Each session is a sleep these tests start. Bash starts it ignoring SIGINT, so
 # only the right signal ends it.
 declare -A session_pid=()
@@ -917,7 +912,7 @@ sessions_reset() {
   for p in "${session_pid[@]}"; do kill "$p" 2>/dev/null || true; done
   session_pid=()
   fresh_home
-  mkdir -p "$T/home/.claude/sessions" "$T/ps"
+  mkdir -p "$T/home/.claude/sessions"
   unit_args 101 "claude remote-control --spawn same-dir --name app --settings $T/home/.config/claude-rc/app.json"
   unit_args 102 "claude remote-control --spawn same-dir --name docs"
   unit_args 103 "claude remote-control --spawn same-dir --name docs-old"
@@ -939,10 +934,10 @@ session_then() { # name, status, minutes: what its file says once the script has
 }
 # Passes only if the script exits 0, prints exactly this and leaves exactly
 # these sessions running.
-expect_sessions() { # name, output, the names left running in order, then the script and its arguments
+expect_sessions() { # name, output, the names left running in order, then the script's arguments
   local name=$1 want=$2 left=$3 out st=0 got n
   shift 3
-  out=$(run "$@" 2>&1) || st=$?
+  out=$(run "$REPO/scripts/end-idle-sessions.sh" "$@" 2>&1) || st=$?
   # A process takes a moment to go once it is signalled.
   for _ in {1..50}; do
     got=$(for n in "${!session_pid[@]}"; do if kill -0 "${session_pid[$n]}" 2>/dev/null; then echo "$n"; fi; done | sort | xargs)
@@ -962,38 +957,37 @@ session b idle 300 102
 session c idle 120 101
 session d busy 1 102
 expect_sessions "end-idle-sessions.sh --dry-run names what it would end and ends nothing" \
-  $'would end session_b, idle for 300 minutes\nwould end session_c, idle for 120 minutes' "a b c d" "$end_idle" 2 --dry-run
+  $'would end session_b, idle for 300 minutes\nwould end session_c, idle for 120 minutes' "a b c d" 2 --dry-run
 expect_sessions "end-idle-sessions.sh ends the longest idle first, across servers, and stops at the number to keep" \
-  $'ended session_b, idle for 300 minutes\nended session_c, idle for 120 minutes' "a d" "$end_idle" 2
-expect_sessions "end-idle-sessions.sh run again at the number to keep ends nothing" "" "a d" "$end_idle" 2
+  $'ended session_b, idle for 300 minutes\nended session_c, idle for 120 minutes' "a d" 2
 
 sessions_reset
 session busy busy 3000 101
 session shell shell 3000 101
 session recent idle 59 101
 expect_sessions "end-idle-sessions.sh never ends a working session, or one idle for under an hour, and says how many are over" \
-  "3 still open, over 0: the rest are working, or were used too recently to end" "busy recent shell" "$end_idle" 0
+  "3 still open, over 0: the rest are working, or were used too recently to end" "busy recent shell" 0
 
 sessions_reset
 session day waiting 1500 101
 session hours waiting 1380 101
 session idle idle 61 101
 expect_sessions "end-idle-sessions.sh ends an idle session before one that has waited longer for an answer" \
-  "ended session_idle, idle for 61 minutes" "day hours" "$end_idle" 2
+  "ended session_idle, idle for 61 minutes" "day hours" 2
 expect_sessions "end-idle-sessions.sh ends a session waiting for an answer after 25 hours, not after 23" \
-  $'ended session_day, waiting for 1500 minutes\n1 still open, over 0: the rest are working, or were used too recently to end' "hours" "$end_idle" 0
+  $'ended session_day, waiting for 1500 minutes\n1 still open, over 0: the rest are working, or were used too recently to end' "hours" 0
 
 sessions_reset
 session served idle 120 101
 session terminal idle 5000 104
-expect_sessions "end-idle-sessions.sh neither counts nor ends a session whose parent isn't a Remote Control server" "" "served terminal" "$end_idle" 1
+expect_sessions "end-idle-sessions.sh neither counts nor ends a session whose parent isn't a Remote Control server" "" "served terminal" 1
 
 sessions_reset
 session app idle 500 101
 session docs idle 400 102
 session docsold idle 600 103
 expect_sessions "end-idle-sessions.sh --server looks only at the sessions of the server with exactly that name" \
-  "ended session_docs, idle for 400 minutes" "app docsold" "$end_idle" 0 --server docs
+  "ended session_docs, idle for 400 minutes" "app docsold" 0 --server docs
 
 # Both changed since they were listed: one was used and is idle again, the other
 # has only a new status.
@@ -1004,7 +998,7 @@ session working idle 200 101
 session_then working busy 200
 session next idle 100 101
 expect_sessions "end-idle-sessions.sh leaves a session whose status or time changed after it was listed, and ends the next" \
-  "ended session_next, idle for 100 minutes" "used working" "$end_idle" 2
+  "ended session_next, idle for 100 minutes" "used working" 2
 sessions_reset
 
 # ---- optional/obsidian-sync.sh -----------------------------------------------

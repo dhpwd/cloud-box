@@ -30,4 +30,13 @@ The script reads the file again just before it signals, because a session can be
 
 ## Checking a change to the script
 
-`tests/run.sh` covers which sessions it picks, with `sleep` processes standing in for them. To check a real one, start a server with a `--name` of its own in a scratch folder and run the script as a systemd user service, as the timer does, with `--server <name>`. On a box in use, never run it without `--server` or `--dry-run`: it would end the owner's own sessions.
+`tests/run.sh` covers which sessions it picks, with `sleep` processes standing in for them. To check a real one, start a server with a `--name` of its own in a scratch folder, then run the script on it as a systemd user service, as the timer does:
+
+```bash
+systemd-run --user --wait --collect --quiet --unit=end-idle-check -E IDLE_MINUTES=0 <checkout>/scripts/end-idle-sessions.sh 0 --server <name>
+journalctl --user -u end-idle-check.service -n 5 --no-pager -o cat
+```
+
+It prints "ended session_…", the session's process is gone and the server is still running. A message sent to the session from the app starts it again.
+
+On a box in use, never run it without `--server` or `--dry-run`: it would end the owner's own sessions.
