@@ -55,10 +55,10 @@ A new folder, or a GitHub repo cloned here, gets its own Remote Control server w
 
 1. Create it: `gh repo clone <owner/repo> ~/Workspace/<name>`, or for a new project `mkdir ~/Workspace/<name>` and `git init` there. If the owner wants a new project on GitHub, make a first commit they agree to, then `gh repo create <name> --private --source . --push`
 2. If `<spawn mode>` is `worktree`, every session gets its own git worktree, so the folder needs to be a git repository with at least one commit: `git -C ~/Workspace/<name> rev-parse --verify -q HEAD` prints one. If it doesn't, tell the owner the folder can't have a server until it does, and stop here rather than start a server that will fail
-3. Trust it once for Remote Control. It should print "Ready". If it doesn't, stop and tell the owner what it printed:
+3. Trust it once for Remote Control. If the project has a `.claude` folder or a `.mcp.json`, and you don't know that the owner wrote it, first tell them what it adds, allows and runs, and go on only if they say yes. The command waits for the question "Trust this folder? [y/N]" and answers y to that question only. It should print "Ready". If it doesn't, stop and tell the owner what it printed:
 
 ```bash
-cd ~/Workspace/<name> && (sleep 4; printf 'y\r'; sleep 12) | timeout 20 script -qec "claude remote-control --no-create-session-in-dir --spawn <spawn mode> --name <name>" /dev/null
+cd ~/Workspace/<name> && s=$(mktemp) && { (for i in {1..10}; do sleep 1; if tail -n 1 "$s" | grep -aqxF 'Trust this folder? [y/N] '; then printf 'y\r'; break; fi; done; sleep 12) | TERM=dumb timeout 30 script -qefc "stty rows 50 cols 200; claude remote-control --no-create-session-in-dir --spawn <spawn mode> --name <name>" "$s"; rm -f "$s"; }
 ```
 
 4. Start its server: `systemctl --user enable --now claude-rc@<name>.service`. After 20 seconds, `systemctl --user is-active claude-rc@<name>.service` prints `active` and the folder shows in the owner's Claude apps

@@ -629,12 +629,13 @@ rc_stray_down() { # journal
   rc_unchanged "$NO_SLEEP" STUB_ACTIVE=no STUB_RC_UNITS="claude-rc@old.service:active" STUB_JOURNAL="$1"
 }
 rc_stray_retry="   old isn't in RC_REPOS, so running this again skips it while it is down. Its server retries every 30 seconds, so it comes back by itself once the cause is fixed. Check with: systemctl --user status claude-rc@old.service"
+rc_trust_choose="   Choose \"Yes, I trust this folder\" (down arrow, then Enter). If it asks to enable Remote Control, answer y."
 out=$(rc_stray_down "Error: Workspace not trusted") && st=0 || st=$?
 if [ "$st" -eq 0 ]; then
   bad "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down: exited 0" "$out"
 elif [[ $out != *"!! old: not active"* || $out != *"The trust step was missed for old"* || $out != *"    app: active"* ]]; then
   bad "05-remote-control.sh reports a restarted server not in RC_REPOS that stayed down, with its cause" "$out"
-elif [ "$st" -ne 1 ] || [[ $out != *"   answer y to each question, wait until it says it is running, then press Ctrl+C."$'\n'"$rc_stray_retry" ||
+elif [ "$st" -ne 1 ] || [[ $out != *"$rc_trust_choose"$'\n'"   Wait until it says Ready, then press Ctrl+C."$'\n'"$rc_stray_retry" ||
   $out == *"run this again"* ]]; then
   bad "05-remote-control.sh names no rerun for a restarted server not in RC_REPOS whose trust step was missed, and ends with its retry line" "exit $st"$'\n'"$out"
 else
@@ -647,7 +648,7 @@ for cause in trust policy other; do
   case $cause in
     trust)
       journal="Error: Workspace not trusted"
-      want="   answer y to each question, wait until it says it is running, press Ctrl+C, then run this again."
+      want="$rc_trust_choose"$'\n'"   Wait until it says Ready, press Ctrl+C, then run this again."
       ;;
     policy)
       journal="Error: Remote Control is disabled by your organization's policy."
