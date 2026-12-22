@@ -227,7 +227,7 @@ cd ~/Workspace/<repo or vault dir>
 claude remote-control --no-create-session-in-dir --spawn <RC_SPAWN, same-dir unless you set it>
 ```
 
-At "Trust this folder?", press the down arrow to move to "Yes, I trust this folder", then Enter: the menu starts on "No, cancel". If it asks "Enable Remote Control? (y/n)", which it does once per box, answer `y`. Wait until it says "Ready", then press Ctrl+C. This is a normal step, not a repair.
+At "Trust this folder?", press the down arrow to move to "Yes, I trust this folder", then Enter: the menu starts on "No, cancel". If it asks "Enable Remote Control? (y/n)", which it does once per box, answer `y`. If the menu lists settings from a repo the owner may not have written, get the owner's yes before you accept. Wait until it says "Ready", then press Ctrl+C. This is a normal step, not a repair.
 
 ### 7. Remote Control (operator, box user)
 
