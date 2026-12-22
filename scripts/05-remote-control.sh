@@ -199,10 +199,11 @@ for r in "${RC_DIRS[@]}" ${restarted_strays[@]+"${restarted_strays[@]}"}; do
     *"Workspace not trusted"* | *"Enable Remote Control?"*)
       echo "   The trust step was missed for $r. As $BOX_USER, in a terminal:" >&2
       echo "     cd ~/Workspace/$r && claude remote-control --no-create-session-in-dir --spawn $RC_SPAWN" >&2
+      echo "   Choose \"Yes, I trust this folder\" (down arrow, then Enter). If it asks to enable Remote Control, answer y." >&2
       if [ -n "$rerun" ]; then
-        echo "   answer y to each question, wait until it says it is running, press Ctrl+C, then run this again." >&2
+        echo "   Wait until it says Ready, press Ctrl+C, then run this again." >&2
       else
-        echo "   answer y to each question, wait until it says it is running, then press Ctrl+C." >&2
+        echo "   Wait until it says Ready, then press Ctrl+C." >&2
       fi
       ;;
     *"disabled by your organization's policy"*)
