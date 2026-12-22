@@ -39,9 +39,9 @@ A session started in a terminal also has a `bridgeSessionId` once Remote Control
 
 ```bash
 systemd-run --user --wait --collect --quiet --unit=end-idle-check -E IDLE_MINUTES=0 <checkout>/scripts/end-idle-sessions.sh 0 --server <name>
-journalctl --user -u end-idle-check.service -n 5 --no-pager -o cat
+journalctl --user -t end-idle-sessions.sh -n 5 --no-pager
 ```
 
-It prints "ended session_…", the session's process is gone and the server is still running. A message sent to the session from the app starts it again.
+It prints "ended session_…", the session's process is gone and the server is still running. Read the log with `-t`, not `-u`: the script prints and exits at once, and the journal can then record a line without its unit. A message sent to the session from the app starts it again.
 
 On a box in use, never run it without `--server` or `--dry-run`: it would end the owner's own sessions.

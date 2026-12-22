@@ -56,7 +56,7 @@ A server at its limit of open sessions leaves a new one waiting and says nothing
 
 1. `systemctl --user is-active claude-rc@<dir>.service`. If it doesn't print `active`, the server is down, not full: read its log as under "Without root" and skip the steps below
 2. `pgrep -fc -P "$(systemctl --user show -p MainPID --value claude-rc@<dir>.service)" -- '[-]-session-id cse_'` counts that server's open sessions. It takes 32, or `RC_CAPACITY` if `box.env` sets it
-3. `ps -ww -o args= -p "$(systemctl --user show -p MainPID --value claude-rc@<dir>.service)"` prints how that server was started. With `--spawn worktree`, go to step 4: the hourly check ends nothing there. Otherwise `systemctl --user start claude-rc-idle.service` runs the check now. `journalctl --user -u claude-rc-idle.service -n 20 --no-pager -o cat` shows what it ended and, if it is still over the number it keeps, how many are open
+3. `ps -ww -o args= -p "$(systemctl --user show -p MainPID --value claude-rc@<dir>.service)"` prints how that server was started. With `--spawn worktree`, go to step 4: the hourly check ends nothing there. Otherwise `systemctl --user start claude-rc-idle.service` runs the check now. `journalctl --user -t end-idle-sessions.sh -n 20 --no-pager` shows, with times, what each check ended and, if it was still over the number it keeps, how many were open. A check with nothing to end adds no line
 4. If the server is still full, ask the owner which sessions to archive in the app. Any the check left are working, waiting for an answer or were used in the last hour
 
 ## A new project in the Claude apps
