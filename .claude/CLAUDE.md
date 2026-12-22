@@ -36,3 +36,4 @@ Bash scripts that build a Debian 13 server into a box whose Claude Code sessions
 ## Key references
 
 - `README.md` – the build order, inputs and what each script does. Read the section for a script before changing it
+- `docs/claude-code-trust.md` – how Claude Code asks to trust a folder, and the live check for the box skill's trust command. Read it before changing that command or the trust step
