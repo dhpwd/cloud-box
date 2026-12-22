@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Tests for the scripts' checks, the laptop script's selection and the key and
-# lockdown handling. Needs no root and no network, and is safe on a live box:
-# every script runs under env -i with HOME and TMPDIR in a temporary directory,
-# no session sockets, and a stub directory first on PATH that holds every
-# command a script under test could use to change a host. The temporary
-# directory is removed at the end.
+# Tests for the scripts' checks, the laptop script's selection, the ending of
+# idle sessions and the key and lockdown handling. Needs no root and no network,
+# and is safe on a live box: every script runs under env -i with HOME and TMPDIR
+# in a temporary directory, no session sockets, and a stub directory first on
+# PATH that holds every command a script under test could use to change a host.
+# kill is part of bash, so a script that uses it is given only processes these
+# tests started. The temporary directory is removed at the end.
 #
 #   tests/run.sh
 
@@ -183,9 +184,14 @@ case " $* " in
       echo "${e%%:*} loaded ${e#*:}"
     done ;;
 esac'
-# A process's arguments are $STUB_DIR/ps/<pid>, or STUB_PS_ARGS.
+# A process's arguments are $STUB_DIR/ps/<pid>, or STUB_PS_ARGS, and its
+# parent is in <pid>.ppid, given only while the process runs. A <pid>.then file
+# there becomes the session file of that process when ps is first asked about
+# it.
 stub ps 'f="$STUB_DIR/ps/${!#}"
+[ ! -f "$f.then" ] || mv "$f.then" "$HOME/.claude/sessions/${!#}.json"
 case " $* " in
+  *" ppid= "*) kill -0 "${!#}" 2>/dev/null && cat "$f.ppid" ;;
   *" -ww "*) if [ -f "$f" ]; then cat "$f"; else printf "%s\n" "${STUB_PS_ARGS:-}"; fi ;;
   *) printf "%s\n" "${STUB_PS_ARGS:0:40}" ;;
 esac'
@@ -282,6 +288,7 @@ path_without() {
 REAL_HOME=$HOME
 watched() {
   for p in "$REAL_HOME/.config/systemd/user/claude-rc@.service" "$REAL_HOME/.config/systemd/user/obsidian-sync@.service" \
+    "$REAL_HOME/.config/systemd/user/claude-rc-idle.service" "$REAL_HOME/.config/systemd/user/claude-rc-idle.timer" \
     "$REAL_HOME/.tmux.conf" "$REAL_HOME/.claude/skills/cloud-box/SKILL.md" \
     /etc/cloud-box /run/cloud-box \
     /etc/ssh/sshd_config.d/00-cloud-box-key-only.conf; do
@@ -524,6 +531,33 @@ if [ "$st" -ne 0 ] || ! cmp -s "$REPO/skills/cloud-box/SKILL.md" "$skill" || [ "
 else
   ok "05-remote-control.sh run again leaves the box skill as it is and changes nothing else"
 fi
+# The hourly check's units, on a box built before them and again on the next
+# run, with the server running as wanted each time.
+idle_units="$T/home/.config/systemd/user/claude-rc-idle"
+for c in unset:10 4:3 10:9 20:10; do
+  cap=${c%:*}
+  [ "$cap" != unset ] || cap=
+  name="05-remote-control.sh with RC_CAPACITY ${c%:*} installs the hourly timer to keep ${c#*:} sessions, and restarts no server then or on the next run"
+  rm -f "$idle_units".*
+  : >"$LOG"
+  for n in first second; do
+    out=$(rc_unchanged RC_CAPACITY="$cap" \
+      STUB_PS_ARGS="claude remote-control --spawn same-dir${cap:+ --capacity $cap} --name app --settings $rc/app.json") && st=0 || st=$?
+    if [ "$st" -ne 0 ] || [[ $out != *"app: running, unchanged"* ]] || grep -qE ' (re)?start ' "$LOG"; then
+      bad "$name: the $n run" "$out"$'\n'"$(cat "$LOG")"
+      continue 2
+    fi
+  done
+  if [ "$(grep '^ExecStart=' "$idle_units.service")" != "ExecStart=\"$REPO/scripts/end-idle-sessions.sh\" ${c#*:}" ] ||
+    ! grep -qx 'Type=oneshot' "$idle_units.service" ||
+    ! grep -qx 'OnCalendar=hourly' "$idle_units.timer" || ! grep -qx 'WantedBy=timers.target' "$idle_units.timer"; then
+    bad "$name: the units" "$(cat "$idle_units".*)"
+  elif [ "$(grep -A1 -x 'systemctl --user daemon-reload' "$LOG" | grep -cx 'systemctl --user enable --quiet --now claude-rc-idle.timer')" -ne 2 ]; then
+    bad "$name: enabled after the reload" "$(cat "$LOG")"
+  else
+    ok "$name"
+  fi
+done
 out=$(rc_unchanged STUB_RC_UNITS="claude-rc@old.service:inactive") || true
 if [[ $out != *"claude-rc@old is set up but not in RC_REPOS"* ]]; then
   bad "05-remote-control.sh names a stopped server that isn't in RC_REPOS" "$out"
@@ -871,6 +905,107 @@ elif ! grep -qx 'systemctl --user enable --quiet claude-rc@notes.service' "$LOG"
 else
   ok "05-remote-control.sh serves a vault with no repos"
 fi
+
+# ---- end-idle-sessions.sh ----------------------------------------------------
+
+end_idle="$REPO/scripts/end-idle-sessions.sh"
+# Each session is a sleep these tests start. Bash starts it ignoring SIGINT, so
+# only the right signal ends it.
+declare -A session_pid=()
+sessions_reset() {
+  local p
+  for p in "${session_pid[@]}"; do kill "$p" 2>/dev/null || true; done
+  session_pid=()
+  fresh_home
+  mkdir -p "$T/home/.claude/sessions" "$T/ps"
+  unit_args 101 "claude remote-control --spawn same-dir --name app --settings $T/home/.config/claude-rc/app.json"
+  unit_args 102 "claude remote-control --spawn same-dir --name docs"
+  unit_args 103 "claude remote-control --spawn same-dir --name docs-old"
+  unit_args 104 "tmux new -A -s agents"
+}
+session_file() { # name, status, minutes since the status changed
+  jq -n --argjson pid "${session_pid[$1]}" --arg status "$2" --argjson at "$((($(date +%s) - $3 * 60) * 1000))" --arg id "session_$1" \
+    '{pid: $pid, status: $status, statusUpdatedAt: $at, bridgeSessionId: $id}'
+}
+session() { # name, status, minutes since the status changed, its parent's pid
+  sleep 300 >/dev/null 2>&1 &
+  session_pid[$1]=$!
+  disown "$!"
+  session_file "$1" "$2" "$3" >"$T/home/.claude/sessions/${session_pid[$1]}.json"
+  printf '%7s\n' "$4" >"$T/ps/${session_pid[$1]}.ppid"
+}
+session_then() { # name, status, minutes: what its file says once the script has listed it
+  session_file "$1" "$2" "$3" >"$T/ps/${session_pid[$1]}.then"
+}
+# Passes only if the script exits 0, prints exactly this and leaves exactly
+# these sessions running.
+expect_sessions() { # name, output, the names left running in order, then the script and its arguments
+  local name=$1 want=$2 left=$3 out st=0 got n
+  shift 3
+  out=$(run "$@" 2>&1) || st=$?
+  # A process takes a moment to go once it is signalled.
+  for _ in {1..50}; do
+    got=$(for n in "${!session_pid[@]}"; do if kill -0 "${session_pid[$n]}" 2>/dev/null; then echo "$n"; fi; done | sort | xargs)
+    [ "$got" != "$left" ] || break
+    sleep 0.1
+  done
+  if [ "$st" -ne 0 ] || [ "$out" != "$want" ] || [ "$got" != "$left" ]; then
+    bad "$name" "exit $st, left running: $got"$'\n'"$out"
+  else
+    ok "$name"
+  fi
+}
+
+sessions_reset
+session a idle 90 101
+session b idle 300 102
+session c idle 120 101
+session d busy 1 102
+expect_sessions "end-idle-sessions.sh --dry-run names what it would end and ends nothing" \
+  $'would end session_b, idle for 300 minutes\nwould end session_c, idle for 120 minutes' "a b c d" "$end_idle" 2 --dry-run
+expect_sessions "end-idle-sessions.sh ends the longest idle first, across servers, and stops at the number to keep" \
+  $'ended session_b, idle for 300 minutes\nended session_c, idle for 120 minutes' "a d" "$end_idle" 2
+expect_sessions "end-idle-sessions.sh run again at the number to keep ends nothing" "" "a d" "$end_idle" 2
+
+sessions_reset
+session busy busy 3000 101
+session shell shell 3000 101
+session recent idle 59 101
+expect_sessions "end-idle-sessions.sh never ends a working session, or one idle for under an hour, and says how many are over" \
+  "3 still open, over 0: the rest are working, or were used too recently to end" "busy recent shell" "$end_idle" 0
+
+sessions_reset
+session day waiting 1500 101
+session hours waiting 1380 101
+session idle idle 61 101
+expect_sessions "end-idle-sessions.sh ends an idle session before one that has waited longer for an answer" \
+  "ended session_idle, idle for 61 minutes" "day hours" "$end_idle" 2
+expect_sessions "end-idle-sessions.sh ends a session waiting for an answer after 25 hours, not after 23" \
+  $'ended session_day, waiting for 1500 minutes\n1 still open, over 0: the rest are working, or were used too recently to end' "hours" "$end_idle" 0
+
+sessions_reset
+session served idle 120 101
+session terminal idle 5000 104
+expect_sessions "end-idle-sessions.sh neither counts nor ends a session whose parent isn't a Remote Control server" "" "served terminal" "$end_idle" 1
+
+sessions_reset
+session app idle 500 101
+session docs idle 400 102
+session docsold idle 600 103
+expect_sessions "end-idle-sessions.sh --server looks only at the sessions of the server with exactly that name" \
+  "ended session_docs, idle for 400 minutes" "app docsold" "$end_idle" 0 --server docs
+
+# Both changed since they were listed: one was used and is idle again, the other
+# has only a new status.
+sessions_reset
+session used idle 300 101
+session_then used idle 0
+session working idle 200 101
+session_then working busy 200
+session next idle 100 101
+expect_sessions "end-idle-sessions.sh leaves a session whose status or time changed after it was listed, and ends the next" \
+  "ended session_next, idle for 100 minutes" "used working" "$end_idle" 2
+sessions_reset
 
 # ---- optional/obsidian-sync.sh -----------------------------------------------
 
