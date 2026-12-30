@@ -37,7 +37,7 @@ run_lock="$HOME/.cloud-box-03-repos.lock"
 stop_run() {
   kill -TERM -- "-$run" 2>/dev/null || true
   for _ in $(seq 50); do
-    kill -0 -- "-$run" 2>/dev/null || exit 130
+    kill -0 -- "-$run" 2>/dev/null || break
     sleep 0.1
   done
   kill -KILL -- "-$run" 2>/dev/null || true
@@ -51,7 +51,7 @@ if [ -z "${CLOUD_BOX_REPOS_DETACHED:-}" ]; then
   CLOUD_BOX_REPOS_DETACHED=1 setsid flock -n -o "$run_lock" bash "$0" "$@" </dev/null >"$run_log" 2>&1 &
   run=$!
   trap stop_run INT
-  tail -n +1 -s 0.1 -f --pid="$run" "$run_log" || true
+  tail -n +1 -s 0.01 -f --pid="$run" "$run_log" || true
   rc=0
   wait "$run" || rc=$?
   exit "$rc"
@@ -180,13 +180,13 @@ install_node() {
   fi
 }
 
-# Prints each host ending in .internal that these lockfiles fetch packages from
-# and this box can't resolve. That ending is reserved for private networks, such
-# as the package mirror Replit writes into a repo's lockfile. npm retries such a
-# host for over a minute, printing nothing, before it fails.
+# Prints each host ending in .internal or .local that a lockfile fetches packages
+# from and this box can't resolve. Both endings are reserved for private
+# networks, and Replit has written its package mirror into lockfiles under each.
+# npm retries such a host for over a minute, printing nothing, before it fails.
 unreachable_hosts() {
   local host
-  { grep -ahoE 'https?://[A-Za-z0-9.-]+\.internal[:/]' "$@" || true; } | sed -E 's#^https?://(.*).$#\1#' | sort -u |
+  grep -aoE 'https?://[A-Za-z0-9.-]+\.(internal|local)[:/]' "$1" | sed -E 's#^https?://(.*).$#\1#' | sort -u |
     while IFS= read -r host; do getent hosts "$host" >/dev/null || echo "$host"; done
 }
 
@@ -232,22 +232,20 @@ for i in "${!REPO_DIRS[@]}"; do
   # Frozen installs, so the lockfile is never rewritten and a package.json that
   # disagrees with it fails here.
   node_pm=
-  locks=()
-  if [ -f "$path/bun.lock" ] || [ -f "$path/bun.lockb" ]; then
-    node_pm=bun
-    for f in bun.lock bun.lockb; do [ ! -f "$path/$f" ] || locks+=("$f"); done
-  elif [ -f "$path/pnpm-lock.yaml" ]; then node_pm=pnpm; locks=(pnpm-lock.yaml)
-  elif [ -f "$path/package-lock.json" ]; then node_pm=npm; locks=(package-lock.json)
+  # bun reads bun.lockb only where there is no bun.lock.
+  if [ -f "$path/bun.lock" ]; then node_pm=bun; lock=bun.lock
+  elif [ -f "$path/bun.lockb" ]; then node_pm=bun; lock=bun.lockb
+  elif [ -f "$path/pnpm-lock.yaml" ]; then node_pm=pnpm; lock=pnpm-lock.yaml
+  elif [ -f "$path/package-lock.json" ]; then node_pm=npm; lock=package-lock.json
   fi
-  hosts=()
-  [ -z "$node_pm" ] || mapfile -t hosts < <(unreachable_hosts "${locks[@]/#/$path/}")
-  if [ ${#hosts[@]} -gt 0 ]; then
-    printf -v from '%s and ' "${hosts[@]}"
-    private="a private address"
-    [ ${#hosts[@]} -eq 1 ] || private="each a private address"
-    failed+=("$dir: its ${locks[0]}${locks[1]:+ or ${locks[1]}} fetches packages from ${from% and }, $private this box can't reach, so its install was skipped. Ask a session in $dir to point those URLs at https://registry.npmjs.org (for Replit's mirror, replace http://package-firewall.replit.internal/npm/ with https://registry.npmjs.org/), then commit and push")
-  elif [ -n "$node_pm" ]; then
-    install_node "$dir" "$path" "$node_pm"
+  if [ -n "$node_pm" ]; then
+    mapfile -t hosts < <(unreachable_hosts "$path/$lock")
+    if [ ${#hosts[@]} -eq 0 ]; then
+      install_node "$dir" "$path" "$node_pm"
+    else
+      printf -v from '%s and ' "${hosts[@]}"
+      failed+=("$dir: its $lock fetches packages from ${from% and }, ${hosts[1]:+each }a private address this box can't reach, so its install was skipped. Ask a session in $dir to point those URLs at https://registry.npmjs.org (for Replit's mirror, replace the start of each URL, up to and including /npm/, with https://registry.npmjs.org/), then commit and push")
+    fi
   fi
   if [ -f "$path/uv.lock" ]; then
     (cd "$path" && uv sync --frozen) || failed+=("$dir: uv sync --frozen failed")

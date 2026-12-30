@@ -2101,19 +2101,18 @@ done
 
 # A lockfile that fetches packages from a private host this box can't resolve.
 # The repo's other steps still run, and so do the other repos.
-REPLIT=http://package-firewall.replit.internal/npm
 unreachable_entry() { # dir, its lockfile, the host and what it is
-  echo "!!   $1: its $2 fetches packages from $3 this box can't reach, so its install was skipped. Ask a session in $1 to point those URLs at https://registry.npmjs.org (for Replit's mirror, replace http://package-firewall.replit.internal/npm/ with https://registry.npmjs.org/), then commit and push"
+  echo "!!   $1: its $2 fetches packages from $3 this box can't reach, so its install was skipped. Ask a session in $1 to point those URLs at https://registry.npmjs.org (for Replit's mirror, replace the start of each URL, up to and including /npm/, with https://registry.npmjs.org/), then commit and push"
 }
 repo_fixture app package-lock.json
 mkdir -p "$T/home/Workspace/web/.git" "$T/home/Workspace/api/.git"
-printf '{"packages": {"node_modules/ms": {"resolved": "%s/ms/-/ms-2.1.3.tgz"}}}\n' "$REPLIT" >"$T/home/Workspace/app/package-lock.json"
+printf '{"packages": {"node_modules/ms": {"resolved": "http://package-firewall.replit.internal/npm/ms/-/ms-2.1.3.tgz"}}}\n' >"$T/home/Workspace/app/package-lock.json"
 touch "$T/home/Workspace/app/uv.lock" "$T/home/Workspace/app/.pre-commit-config.yaml" "$T/home/Workspace/api/pnpm-lock.yaml"
-printf '{"packages": {"ms": ["ms@2.1.3", "%s/ms/-/ms-2.1.3.tgz", {}, "sha512-x"]}}\n' "$REPLIT" >"$T/home/Workspace/web/bun.lock"
+printf '{"packages": {"ms": ["ms@2.1.3", "http://package-firewall.replit.local/npm/ms/-/ms-2.1.3.tgz", {}, "sha512-x"]}}\n' >"$T/home/Workspace/web/bun.lock"
 out=$(run REPOS="app=org/app web=org/web api=org/api" bash "$REPO/scripts/03-repos.sh" 2>&1) && rc=0 || rc=$?
 name="03-repos.sh names a lockfile that fetches from a private host the box can't reach, skips only that install and handles the rest"
 if [ "$rc" -ne 1 ] || ! grep -qxF "$(unreachable_entry app package-lock.json "package-firewall.replit.internal, a private address")" <<<"$out" ||
-  ! grep -qxF "$(unreachable_entry web bun.lock "package-firewall.replit.internal, a private address")" <<<"$out"; then
+  ! grep -qxF "$(unreachable_entry web bun.lock "package-firewall.replit.local, a private address")" <<<"$out"; then
   bad "$name" "exit $rc"$'\n'"$out"
 elif grep -qE '^(npm|npx|bun) ' "$LOG"; then
   bad "$name: ran an install" "$(cat "$LOG")"
@@ -2122,15 +2121,24 @@ elif ! grep -q '^pnpm install --frozen-lockfile' "$LOG" || ! grep -q '^uv sync -
 else
   ok "$name"
 fi
-# Both of bun's lockfiles count, the binary one included, and only the hosts
-# that don't resolve are named.
-repo_fixture app bun.lock
-printf '"http://up.internal/a.tgz"\n"https://down-1.internal:8443/b.tgz"\n' >"$T/home/Workspace/app/bun.lock"
-printf '\0\1\377https://down-2.internal/c.tgz\0' >"$T/home/Workspace/app/bun.lockb"
+# bun's binary lockfile, where only the hosts that don't resolve are named.
+repo_fixture app bun.lockb
+printf '\0\1\377http://up.internal/a.tgz\0https://down-1.internal:8443/b.tgz\0https://down-2.local/c.tgz\0' >"$T/home/Workspace/app/bun.lockb"
 out=$(repos STUB_RESOLVES=up.internal) && rc=0 || rc=$?
-name="03-repos.sh names every private host the box can't reach in either of a repo's bun lockfiles"
+name="03-repos.sh names every private host the box can't reach in a bun.lockb"
 if [ "$rc" -ne 1 ] || grep -q '^bun ' "$LOG" ||
-  ! grep -qxF "$(unreachable_entry app "bun.lock or bun.lockb" "down-1.internal and down-2.internal, each a private address")" <<<"$out"; then
+  ! grep -qxF "$(unreachable_entry app bun.lockb "down-1.internal and down-2.local, each a private address")" <<<"$out"; then
+  bad "$name" "exit $rc"$'\n'"$out"
+else
+  ok "$name"
+fi
+# bun ignores a bun.lockb left beside a bun.lock.
+cp "$T/home/Workspace/app/bun.lockb" "$T/stale.lockb"
+repo_fixture app bun.lock
+mv "$T/stale.lockb" "$T/home/Workspace/app/bun.lockb"
+out=$(repos) && rc=0 || rc=$?
+name="03-repos.sh installs from a bun.lock beside a bun.lockb that names a private host the box can't reach"
+if [ "$rc" -ne 0 ] || ! grep -q '^bun install --frozen-lockfile' "$LOG" || grep -q '^getent ' "$LOG"; then
   bad "$name" "exit $rc"$'\n'"$out"
 else
   ok "$name"
@@ -2203,12 +2211,13 @@ slow_fixture() {
   repo_fixture app package-lock.json
   rm -f "$T/slow/session" "$T/slow/go"
 }
-SLOW_PATH="PATH=$T/slow:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin"
+# The stub sleep skips the wait before Ctrl+C kills what is left.
+SLOW_PATH="PATH=$T/slow:$T/nosleep:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin"
 RUN_LOG="$T/home/cloud-box-03-repos.log"
 FOLLOW="tail -f $RUN_LOG"
 DONE="==> Done. Next: laptop/push.sh from the owner's laptop (see the README)"
 repos_in_terminal() { # close or interrupt
-  run REPOS="app=org/app" "$SLOW_PATH" python3 "$T/slow/in-terminal.py" "$1" "$T/slow/session" bash "$REPO/scripts/03-repos.sh" 2>&1
+  repos "$SLOW_PATH" python3 "$T/slow/in-terminal.py" "$1" "$T/slow/session"
 }
 # Waits up to 10 seconds for a command to succeed.
 wait_until() {
@@ -2245,7 +2254,7 @@ else
 fi
 
 slow_fixture
-run REPOS="app=org/app" "$SLOW_PATH" bash "$REPO/scripts/03-repos.sh" >"$T/slow/first.out" 2>&1 &
+repos "$SLOW_PATH" >/dev/null &
 first=$!
 wait_until test -e "$T/slow/session" || true
 before=$(cat "$RUN_LOG")
@@ -2460,19 +2469,19 @@ n=$(gh api user --jq '.name // .login') && e=$(gh api user --jq '"\(.id)+\(.logi
 LINE
 )
 TO_RESET="To use the name and address of the GitHub account the box is signed in to, run this on the box as agent (after gh auth login, if it isn't signed in):"
-for email in you@example.com You@Example.ORG me@EXAMPLE.net owner owner@acme.test me@myexample.com me@mail.example.com.au none; do
+for email in You@Example.com owner@acme.test none; do
   push_fixture
   printf '[user]\n\tname = Test Owner\n\temail = %s\n' "$email" >"$T/home/.gitconfig"
-  want=
-  name="push.sh copies $email and prints nothing about it"
   case $email in
-    *@acme.test | *@myexample.com | *.au) ;;
     none)
       rm "$T/home/.gitconfig"
       name="push.sh prints how to set an identity on the box when the laptop has none"
       want="    none on this laptop. $TO_RESET" ;;
+    *@acme.test)
+      name="push.sh copies a normal email and prints nothing about it"
+      want= ;;
     *)
-      name="push.sh copies the placeholder $email, warns and prints how to replace it"
+      name="push.sh copies a placeholder email, warns, prints how to replace it and exits 0"
       want="!! $email is a placeholder, so commits made on the box won't show as the owner's on GitHub. $TO_RESET" ;;
   esac
   out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) && rc=0 || rc=$?
@@ -2487,6 +2496,14 @@ for email in you@example.com You@Example.ORG me@EXAMPLE.net owner owner@acme.tes
     ok "$name"
   fi
 done
+out=$(run bash -c 'eval "$(sed -n "/^is_placeholder_email() {/,/^}/p" "$1")"; shift
+  for e; do ! is_placeholder_email "$e" || printf "%s " "$e"; done' _ "$REPO/laptop/push.sh" \
+  you@example.com me@EXAMPLE.org me@example.Net owner me@myexample.com me@mail.example.com me@example.com.au me@example.co 2>&1) || true
+if [ "$out" = "you@example.com me@EXAMPLE.org me@example.Net owner " ]; then
+  ok "push.sh takes an email for a placeholder only at example.com, .org or .net, or with no @"
+else
+  bad "push.sh takes an email for a placeholder only at example.com, .org or .net, or with no @" "$out"
+fi
 
 push_fixture
 rm "$T/home/.claude.json"
