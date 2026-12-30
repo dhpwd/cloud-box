@@ -46,6 +46,7 @@ stub journalctl 'printf "%s\n" "${STUB_JOURNAL:-}"'
 # An install of obsidian-headless leaves the ob stub reporting its version.
 stub npm 'case "$1 $2" in
   "install -g") mkdir -p "$STUB_DIR/ob"; echo "${3#obsidian-headless@}" >"$STUB_DIR/ob/version" ;;
+  "config get") case "${STUB_NPM_REPLACE:-npmjs}" in fails) echo "{ error }"; exit 1 ;; blank) echo ;; *) echo "${STUB_NPM_REPLACE:-npmjs}" ;; esac ;;
   "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;;
 esac'
 # Obsidian's headless client. Remote vaults come from $STUB_DIR/ob-remote.json,
@@ -80,6 +81,8 @@ case $1 in
 esac'
 # As pnpm 12 does, the modules folder comes from pnpm-workspace.yaml's
 # modulesDir, as written, and modules-dir in .npmrc is ignored. With
+# STUB_PNPM_PURGE, node_modules was made by another version, which pnpm won't
+# rebuild without a terminal to ask in unless it is told not to ask. With
 # STUB_PNPM_NESTED, a pnpm that a postinstall script runs prints its skipped
 # builds before the install itself fails: with pnpm 12's code, an older
 # pnpm's ELIFECYCLE (between thin spaces, as pnpm 9 prints it), or killed
@@ -87,6 +90,10 @@ esac'
 stub pnpm 'm=$(sed -n "s/^modulesDir:[[:space:]]*//p" pnpm-workspace.yaml 2>/dev/null)
 if [ "$1 $2 $3" = "config get modules-dir" ]; then [ -z "${STUB_PNPM_CONFIG_FAIL:-}" ] || exit 1; echo "${m:-undefined}"; exit 0; fi
 [ "$1" = install ] || exit 0
+if [ -n "${STUB_PNPM_PURGE:-}" ] && [[ " $* " != *" --config.confirmModulesPurge=false "* ]]; then
+  echo "ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY"
+  exit 1
+fi
 [ -z "${STUB_PNPM_FAIL:-}" ] || exit 1
 [ -z "${STUB_PNPM_NOOP:-}" ] || { echo "Already up to date"; exit 0; }
 [ -z "${STUB_PNPM_IGNORED_AGAIN:-}" ] || { echo "Error: ERR_PNPM_IGNORED_BUILDS"; exit 1; }
@@ -133,9 +140,13 @@ stub ufw 'case "$1 $2" in "--force reset")
   if [ -n "${STUB_UFW_SLOW:-}" ]; then (sleep 3; echo "ufw helper wrote rules late" >>"$STUB_LOG") & wait; fi ;;
   "--force disable") exit "${STUB_UFW_DISABLE:-0}" ;;
 esac'
-for c in sudo dpkg adduser useradd usermod gpasswd passwd locale-gen update-locale getent; do
+for c in sudo dpkg adduser useradd usermod gpasswd passwd locale-gen update-locale; do
   stub "$c" 'echo "stub: $0 must not run in tests" >&2; exit 1'
 done
+# Resolves only the hosts in STUB_RESOLVES. Looking up an account would find
+# this machine's own, so that is refused.
+stub getent '[ "$1" = hosts ] || { echo "stub: $0 $1 must not run in tests" >&2; exit 1; }
+case " ${STUB_RESOLVES:-} " in *" $2 "*) echo "10.0.0.5 $2" ;; *) exit 2 ;; esac'
 stub uv 'case $1 in tool) exit 0 ;; esac'
 stub tmux 'case $1 in -V) echo "tmux 3.7" ;; esac'
 # Serves laptop/push.sh from the commit a raw.githubusercontent.com URL names,
@@ -2095,6 +2106,312 @@ for case in pnpm pnpm-pinned pnpm-modules-dir pnpm-yaml bun bun-pinned bun-colou
   fi
 done
 
+# A lockfile that fetches packages from a private host this box can't resolve.
+# The repo's other steps still run, and so do the other repos.
+unreachable_entry() { # dir, its lockfile, the host and what it is
+  echo "!!   $1: its $2 fetches packages from $3 this box can't reach, so its install was skipped. Ask a session in $1 to point those URLs at https://registry.npmjs.org (for Replit's mirror, replace the start of each URL, up to and including /npm/, with https://registry.npmjs.org/), then commit and push"
+}
+repo_fixture app package-lock.json
+mkdir -p "$T/home/Workspace/web/.git" "$T/home/Workspace/api/.git"
+printf '{"packages": {"node_modules/ms": {"resolved": "http://package-firewall.replit.internal/npm/ms/-/ms-2.1.3.tgz"}}}\n' >"$T/home/Workspace/app/package-lock.json"
+touch "$T/home/Workspace/app/uv.lock" "$T/home/Workspace/app/.pre-commit-config.yaml" "$T/home/Workspace/api/pnpm-lock.yaml"
+printf '{"packages": {"ms": ["ms@2.1.3", "http://package-firewall.replit.local/npm/ms/-/ms-2.1.3.tgz", {}, "sha512-x"]}}\n' >"$T/home/Workspace/web/bun.lock"
+out=$(run REPOS="app=org/app web=org/web api=org/api" bash "$REPO/scripts/03-repos.sh" 2>&1) && rc=0 || rc=$?
+name="03-repos.sh names a lockfile that fetches from a private host the box can't reach, skips only that install and handles the rest"
+if [ "$rc" -ne 1 ] || ! grep -qxF "$(unreachable_entry app package-lock.json "package-firewall.replit.internal, a private address")" <<<"$out" ||
+  ! grep -qxF "$(unreachable_entry web bun.lock "package-firewall.replit.local, a private address")" <<<"$out"; then
+  bad "$name" "exit $rc"$'\n'"$out"
+elif grep -qE '^(npm ci|npx |bun )' "$LOG"; then
+  bad "$name: ran an install" "$(cat "$LOG")"
+elif ! grep -q '^pnpm install --frozen-lockfile' "$LOG" || ! grep -q '^uv sync --frozen' "$LOG" || ! grep -qx 'pre-commit install' "$LOG"; then
+  bad "$name: left out another step or repo" "$(cat "$LOG")"
+else
+  ok "$name"
+fi
+# bun's binary lockfile. Only the hosts that don't resolve are named, and never
+# a sign-in from a URL.
+repo_fixture app bun.lockb
+printf '\0\1\377http://up.internal/a.tgz\0https://me:SE!CR$ET@down-1.internal:8443?b=1\0https://down-2.LOCAL/c.tgz\0' >"$T/home/Workspace/app/bun.lockb"
+out=$(repos STUB_RESOLVES=up.internal) && rc=0 || rc=$?
+name="03-repos.sh names every private host the box can't reach in a bun.lockb"
+if [ "$rc" -ne 1 ] || grep -q '^bun ' "$LOG" ||
+  ! grep -qxF "$(unreachable_entry app bun.lockb "down-1.internal and down-2.LOCAL, each a private address")" <<<"$out"; then
+  bad "$name" "exit $rc"$'\n'"$out"
+else
+  ok "$name"
+fi
+# bun ignores a bun.lockb left beside a bun.lock.
+cp "$T/home/Workspace/app/bun.lockb" "$T/stale.lockb"
+repo_fixture app bun.lock
+mv "$T/stale.lockb" "$T/home/Workspace/app/bun.lockb"
+out=$(repos) && rc=0 || rc=$?
+name="03-repos.sh installs from a bun.lock beside a bun.lockb that names a private host the box can't reach"
+if [ "$rc" -ne 0 ] || ! grep -q '^bun install --frozen-lockfile' "$LOG" || grep -q '^getent ' "$LOG"; then
+  bad "$name" "exit $rc"$'\n'"$out"
+else
+  ok "$name"
+fi
+# A private host on the owner's own network, and public ones with .internal
+# inside the name or .local in the sign-in, which aren't looked up.
+repo_fixture app package-lock.json
+printf '"https://npm.corp.internal/a.tgz"\n"https://x.internal.example.com/b.tgz"\n"https://dev.local:pw@registry.npmjs.org/c.tgz"\n' >"$T/home/Workspace/app/package-lock.json"
+out=$(repos STUB_RESOLVES=npm.corp.internal) && rc=0 || rc=$?
+name="03-repos.sh installs a repo whose lockfile fetches from a private host that resolves"
+if [ "$rc" -ne 0 ] || ! grep -q '^npm ci' "$LOG" || [ "$(grep '^getent ' "$LOG")" != "getent hosts npm.corp.internal" ]; then
+  bad "$name" "exit $rc"$'\n'"$out"$'\n'"$(cat "$LOG")"
+else
+  ok "$name"
+fi
+
+# A repo that has npm swap a lockfile's hosts for its registry can install.
+for swap in always https://other.internal/npm/ never blank fails; do
+  repo_fixture app package-lock.json
+  echo '"https://npm.corp.internal/a.tgz"' >"$T/home/Workspace/app/package-lock.json"
+  out=$(repos STUB_NPM_REPLACE=$swap) && rc=0 || rc=$?
+  ran=no
+  ! grep -q '^npm ci' "$LOG" || ran=yes
+  want="0 yes"
+  name="03-repos.sh leaves npm to try a private host it can't reach where the repo sets replace-registry-host=$swap"
+  case $swap in never | blank | fails)
+    want="1 no"
+    name="03-repos.sh skips an npm install from a private host it can't reach where replace-registry-host is never, blank or can't be read ($swap)" ;;
+  esac
+  if [ "$rc $ran" != "$want" ]; then
+    bad "$name" "exit $rc"$'\n'"$out"
+  else
+    ok "$name"
+  fi
+done
+repo_fixture app pnpm-lock.yaml
+if ! out=$(repos STUB_PNPM_PURGE=1); then
+  bad "03-repos.sh has pnpm rebuild a node_modules another pnpm version made, with no terminal to ask in" "$out"
+else
+  ok "03-repos.sh has pnpm rebuild a node_modules another pnpm version made, with no terminal to ask in"
+fi
+
+# ---- 03-repos.sh: its own session --------------------------------------------
+
+# An npm ci that prints nothing and lasts until the test lets it go, for at most
+# 30 seconds. Like node, it puts the hangup signal back to its default, so it
+# would die under nohup. Like npm with a download that is stuck, it carries on
+# after the first signal to end. With STUB_OWN_GROUP it leaves the script's
+# process group, as a command run by timeout does. It records the session it
+# runs in, and that it was told to end.
+mkdir -p "$T/slow"
+STUBS="$T/slow" stub npm '[ "$1" = ci ] || exit 0
+exec python3 -c "import os, signal, sys, time
+d = sys.argv[1]
+def mark(name, text):
+    with open(d + \"/new\", \"w\") as f:
+        f.write(text)
+    os.rename(d + \"/new\", d + \"/\" + name)
+def told_to_end(*_):
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    mark(\"ending\", \"\")
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, told_to_end)
+if os.environ.get(\"STUB_OWN_GROUP\"):
+    os.setpgrp()
+mark(\"pid\", str(os.getpid()))
+mark(\"session\", str(os.getsid(0)))
+for _ in range(300):
+    if os.path.exists(d + \"/go\"):
+        sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)" "$STUB_DIR/slow"'
+# The script sleeps only while it gives a stopped run time to clean up. Each
+# sleep lasts until the test says so, for at most 20 seconds.
+STUBS="$T/slow" stub sleep 'touch "$STUB_DIR/slow/waiting"
+for _ in $(seq 400); do [ ! -e "$STUB_DIR/slow/kill" ] || exit 0; /usr/bin/sleep 0.05; done'
+# Ctrl+C mustn't depend on what shows the log getting it too.
+STUBS="$T/slow" stub tail 'trap "" INT; exec /usr/bin/tail "$@"'
+# Runs the script in a terminal of its own and acts once its install is running
+# and its output has reached the terminal:
+#   close            closes the terminal
+#   interrupt        presses Ctrl+C
+#   interrupt-early  presses Ctrl+C at the script's first line instead
+#   interrupt-close  presses Ctrl+C, and closes the terminal while the install
+#                    is ending
+# It then prints the script's exit status, or the signal that ended it as a
+# negative number, except after interrupt-close, where the script lasts as long
+# as the install. It takes in what the run orphans and never collects it, so
+# what has ended stays a zombie until this exits. A suite started in the
+# background can pass signals on as ignored, and bash can't trap one it was
+# started ignoring, so they are put back to their defaults first.
+cat >"$T/slow/in-terminal.py" <<'PY'
+import ctypes, os, pty, select, signal, sys, time
+how, slow, command = sys.argv[1], sys.argv[2], sys.argv[3:]
+ctypes.CDLL(None).prctl(36, 1)  # PR_SET_CHILD_SUBREAPER
+for s in (signal.SIGHUP, signal.SIGINT):
+    signal.signal(s, signal.SIG_DFL)
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execvp(command[0], command)
+shown, end, pressed = b"", time.time() + 20, False
+while True:
+    if time.time() > end:
+        os.kill(pid, signal.SIGKILL)
+        sys.exit("timed out: %r" % shown)
+    if select.select([terminal], [], [], 0.05)[0]:
+        try:
+            shown += os.read(terminal, 65536)
+        except OSError:
+            break
+    if not pressed and (b"==> If the connection" in shown if how == "interrupt-early" else
+                        os.path.exists(slow + "/session") and b"exists, pulling" in shown):
+        if how == "close":
+            break
+        os.write(terminal, b"\x03")
+        pressed = True
+    if how == "interrupt-close" and os.path.exists(slow + "/ending"):
+        break
+os.close(terminal)
+if how != "interrupt-close":
+    print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+slow_fixture() {
+  repo_fixture app package-lock.json
+  rm -f "$T"/slow/{session,ending,waiting,go,kill}
+}
+SLOW_PATH="PATH=$T/slow:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin"
+RUN_LOG="$T/home/cloud-box-03-repos.log"
+FOLLOW="tail -f $RUN_LOG"
+STARTED="==> If the connection drops, this carries on. Reconnect and follow it with: $FOLLOW"
+REFUSED="!! a run is still going. Follow it with: $FOLLOW"
+DONE="==> Done. Next: laptop/push.sh from the owner's laptop (see the README)"
+repos_in_terminal() { # close, interrupt, interrupt-early or interrupt-close, then NAME=value overrides
+  local how=$1
+  shift
+  repos "$SLOW_PATH" "$@" python3 "$T/slow/in-terminal.py" "$how" "$T/slow"
+}
+# Waits up to 10 seconds for a command to succeed.
+wait_until() {
+  for _ in $(seq 100); do
+    "$@" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+run_over() { flock -n "$T/home/.cloud-box-03-repos.lock" true; }
+session_gone() { ! pgrep -s "$(cat "$T/slow/session")" >/dev/null; }
+
+slow_fixture
+out=$(repos_in_terminal close) || true
+touch "$T/slow/go"
+wait_until run_over || true
+name="03-repos.sh finishes when its terminal closes part-way, the install it was running included, and its log ends with the summary"
+if [ "$out" != -1 ]; then
+  bad "$name: the closed terminal didn't end the script it ran" "$out"
+elif [ "$(tail -1 "$RUN_LOG")" != "$DONE" ]; then
+  bad "$name" "$(cat "$RUN_LOG")"
+else
+  ok "$name"
+fi
+
+slow_fixture
+touch "$T/slow/kill"
+out=$(repos_in_terminal interrupt STUB_OWN_GROUP=1) || true
+name="03-repos.sh stops on Ctrl+C with nothing of the run left, an install that prints nothing included"
+if [ "$out" != 130 ] || ! wait_until session_gone; then
+  bad "$name" "exit $out"$'\n'"$(pgrep -a -s "$(cat "$T/slow/session")" || true)"
+  touch "$T/slow/go"
+else
+  ok "$name"
+fi
+
+# As the run starts, over and over, since the moment that matters is short.
+slow_fixture
+touch "$T/slow/kill"
+name="03-repos.sh stops on Ctrl+C as soon as it has said it started"
+early=
+for _ in $(seq 10); do
+  out=$(repos_in_terminal interrupt-early) || true
+  if [ "$out" != 130 ] || ! wait_until run_over; then
+    early="exit $out"$'\n'"$(cat "$RUN_LOG" 2>&1 || true)"
+    break
+  fi
+done
+touch "$T/slow/go"
+if [ -n "$early" ]; then
+  bad "$name" "$early"
+else
+  ok "$name"
+fi
+
+# The terminal closes while npm is still undoing its install.
+slow_fixture
+out=$(repos_in_terminal interrupt-close 2>&1) || out+=" (exit $?)"
+wait_until test -e "$T/slow/waiting" || true
+out2=$(repos) || true
+# Empty, or Z once it has been killed.
+install=$(ps -o stat= -p "$(cat "$T/slow/pid")") || true
+touch "$T/slow/kill"
+name="03-repos.sh gives an install time to end after Ctrl+C, stops it if the terminal then closes, and refuses another run until it has"
+if [ -n "$out" ] || [ ! -e "$T/slow/ending" ] || [ "$out2" != "$REFUSED" ] || [[ $install != [!Z]* ]]; then
+  bad "$name" "the install's state: $install"$'\n'"$out$out2"
+elif ! wait_until session_gone; then
+  bad "$name: something of the run is left" "$(pgrep -a -s "$(cat "$T/slow/session")" || true)"
+  touch "$T/slow/go"
+else
+  ok "$name"
+fi
+
+slow_fixture
+repos "$SLOW_PATH" >/dev/null &
+first=$!
+wait_until test -e "$T/slow/session" || true
+before=$(cat "$RUN_LOG")
+out=$(repos) && rc=0 || rc=$?
+after=$(cat "$RUN_LOG")
+touch "$T/slow/go"
+wait "$first" && first_rc=0 || first_rc=$?
+name="03-repos.sh refuses a second run while one is going, names how to follow it and leaves its log alone"
+if [ "$rc" -ne 1 ] || [ "$out" != "$REFUSED" ]; then
+  bad "$name" "exit $rc"$'\n'"$out"
+elif [[ $before != *"==> app exists, pulling"* ]] || [ "$after" != "$before" ]; then
+  bad "$name: the first run's log changed" "$after"
+elif [ "$first_rc" -ne 0 ] || [ "$(tail -1 "$RUN_LOG")" != "$DONE" ]; then
+  bad "$name: the first run didn't finish" "exit $first_rc"$'\n'"$(cat "$RUN_LOG")"
+else
+  ok "$name"
+fi
+
+slow_fixture
+rm -f "$T"/slow/start.*
+starts=()
+for i in 1 2 3 4; do
+  repos "$SLOW_PATH" >"$T/slow/start.$i" &
+  starts+=($!)
+done
+others_ended() { [ "$(grep -lxF "$REFUSED" "$T"/slow/start.* | wc -l)" = 3 ]; }
+wait_until others_ended || true
+touch "$T/slow/go"
+wait "${starts[@]}" || true
+name="03-repos.sh lets one of several runs started at once through and refuses the rest"
+if ! others_ended || [ "$(grep -lxF "$STARTED" "$T"/slow/start.* | wc -l)" != 1 ]; then
+  bad "$name" "$(cat "$T"/slow/start.*)"
+else
+  ok "$name"
+fi
+
+# What shows the log lags behind the run.
+mkdir -p "$T/lag"
+STUBS="$T/lag" stub tail '/usr/bin/sleep 1; exec /usr/bin/tail "$@"'
+LAG_PATH="PATH=$T/lag:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin"
+repo_fixture app bun.lock
+out=$(repos "$LAG_PATH") && rc=0 || rc=$?
+log=$(cat "$RUN_LOG")
+out2=$(repos "$LAG_PATH" STUB_BUN_INSTALL=1) && rc2=0 || rc2=$?
+log2=$(cat "$RUN_LOG")
+name="03-repos.sh exits with the run's own status and shows everything in its log"
+if [ "$rc" -ne 0 ] || [ "$out" != "$STARTED"$'\n'"$log" ] || [[ $log != *"$DONE" ]]; then
+  bad "$name (a run that succeeds)" "exit $rc"$'\n'"$out"
+elif [ "$rc2" -ne 1 ] || [ "$out2" != "$STARTED"$'\n'"$log2" ] || [[ $log2 != *"!!   app: bun install --frozen-lockfile failed."* ]]; then
+  bad "$name (a run with a failed install)" "exit $rc2"$'\n'"$out2"
+else
+  ok "$name"
+fi
+
 # ---- laptop/push.sh ----------------------------------------------------------
 
 SENTINEL=SENTINEL999
@@ -2141,7 +2458,7 @@ JSON
   echo "a linked skill" >"$T/elsewhere/linked-skill/SKILL.md"
   ln -s "$T/elsewhere/linked-skill" "$h/.claude/skills/linked"
   echo "$SENTINEL" >"$h/.claude/projects/p/history.jsonl"
-  printf '[user]\n\tname = Test Owner\n\temail = owner@example.com\n' >"$h/.gitconfig"
+  printf '[user]\n\tname = Test Owner\n\temail = owner@acme.test\n' >"$h/.gitconfig"
 }
 
 ssh_call_with() { # prints the number of the first ssh call whose arguments hold $1
@@ -2267,6 +2584,49 @@ if [ "$rc" -ne 0 ] || [ -n "$(ssh_call_with tar)" ] || [ -n "$(ssh_call_with 'gi
   bad "push.sh on a laptop with no Claude config and no git identity sends nothing" "$out"
 else
   ok "push.sh on a laptop with no Claude config and no git identity sends nothing"
+fi
+
+# The identity sent as it is, with the way to set a working one where it is a
+# placeholder or there is none.
+RESET=$(cat <<'LINE'
+n=$(gh api user --jq '.name // .login') && e=$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"') && git config --global user.name "$n" && git config --global user.email "$e" && git config --global --get-regexp '^user\.'
+LINE
+)
+TO_RESET="To use the name and address of the GitHub account the box is signed in to, run this on the box as agent (after gh auth login, if it isn't signed in):"
+for email in You@Example.com owner@acme.test none; do
+  push_fixture
+  printf '[user]\n\tname = Test Owner\n\temail = %s\n' "$email" >"$T/home/.gitconfig"
+  case $email in
+    none)
+      rm "$T/home/.gitconfig"
+      name="push.sh prints how to set an identity on the box when the laptop has none"
+      want="    none on this laptop. $TO_RESET" ;;
+    *@acme.test)
+      name="push.sh copies a normal email and prints nothing about it"
+      want= ;;
+    *)
+      name="push.sh copies a placeholder email, warns, prints how to replace it and exits 0"
+      want="!! $email is a placeholder, so commits made on the box won't show as the owner's on GitHub. $TO_RESET" ;;
+  esac
+  out=$(printf 'yes\n' | run bash "$REPO/laptop/push.sh" agent@box --connectors none 2>&1) && rc=0 || rc=$?
+  sent=$(ssh_call_with "git.*config.*user.email.*$email")
+  if [ "$rc" -ne 0 ] || { [ "$email" != none ] && [ -z "$sent" ]; }; then
+    bad "$name: exit $rc, or not copied" "$out"
+  elif [ -n "$want" ] && [[ $out != *$'\n'"$want"$'\n'"$RESET"$'\n'* ]]; then
+    bad "$name" "$out"
+  elif [ -z "$want" ] && [[ $out == *placeholder* || $out == *"gh api user"* ]]; then
+    bad "$name" "$out"
+  else
+    ok "$name"
+  fi
+done
+out=$(run bash -c 'eval "$(sed -n "/^is_placeholder_email() {/,/^}/p" "$1")"; shift
+  for e; do ! is_placeholder_email "$e" || printf "%s " "$e"; done' _ "$REPO/laptop/push.sh" \
+  you@example.com me@EXAMPLE.org me@example.Net owner me@myexample.com me@mail.example.com me@example.com.au me@example.co 2>&1) || true
+if [ "$out" = "you@example.com me@EXAMPLE.org me@example.Net owner " ]; then
+  ok "push.sh takes an email for a placeholder only at example.com, .org or .net, or with no @"
+else
+  bad "push.sh takes an email for a placeholder only at example.com, .org or .net, or with no @" "$out"
 fi
 
 push_fixture

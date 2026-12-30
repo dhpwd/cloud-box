@@ -556,6 +556,25 @@ if ! py connectors "$CHOSEN" | remote "$cmd"; then
   failed=1
 fi
 
+# True for an address that is no one's: at a domain set aside for examples, such
+# as the you@example.com git's own message suggests, or with no domain at all.
+is_placeholder_email() {
+  case $(printf '%s' "$1" | tr '[:upper:]' '[:lower:]') in
+    *@example.com | *@example.org | *@example.net) return 0 ;;
+    *@*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Prints why the box needs an identity, $1, and the command that sets one from
+# its GitHub sign-in, on a line of its own so it can be copied whole.
+print_identity_reset() {
+  echo "$1. To use the name and address of the GitHub account the box is signed in to, run this on the box as ${DEST%@*} (after gh auth login, if it isn't signed in):"
+  cat <<'RESET'
+n=$(gh api user --jq '.name // .login') && e=$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"') && git config --global user.name "$n" && git config --global user.email "$e" && git config --global --get-regexp '^user\.'
+RESET
+}
+
 echo "==> Git identity"
 if [ -n "$NO_GIT" ]; then
   echo "    skipped: git is not installed on this laptop"
@@ -564,8 +583,11 @@ elif [ -n "$GIT_NAME" ] && [ -n "$GIT_EMAIL" ]; then
     echo "!! setting the git identity failed" >&2
     failed=1
   fi
+  if is_placeholder_email "$GIT_EMAIL"; then
+    print_identity_reset "!! $GIT_EMAIL is a placeholder, so commits made on the box won't show as the owner's on GitHub" >&2
+  fi
 else
-  echo "    none on this laptop – set user.name and user.email on the box by hand"
+  print_identity_reset "    none on this laptop"
 fi
 
 echo

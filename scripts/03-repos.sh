@@ -27,6 +27,72 @@ if [ ${#REPO_DIRS[@]} -eq 0 ]; then
   exit 0
 fi
 
+# The run goes in a session of its own, which a dropped SSH connection doesn't
+# reach. nohup isn't enough: node resets the ignored hangup, so npm would die.
+# Three processes run this script. The first shows the log in the terminal and
+# can go at any time. The second leads the new session: it holds the lock until
+# the run is over, a stopped one included, and does the stopping. The third does
+# the work, without the lock, so nothing an install leaves running keeps it.
+run_log="$HOME/cloud-box-03-repos.log"
+run_lock="$HOME/.cloud-box-03-repos.lock"
+
+# These run in the session's leader, and its other processes are the run. The
+# exec keeps the subshell that starts pgrep from being counted as one, and the
+# states leave out a zombie, which has ended and can't be killed.
+run_ended() { [ "$(exec pgrep -r D,R,S,T,t -s $$)" = $$ ]; }
+signal_run() {
+  local pid
+  for pid in $(pgrep -s $$); do
+    [ "$pid" = $$ ] || kill -"$1" "$pid" 2>/dev/null || true
+  done
+}
+# git and npm catch TERM to undo what they had started, and npm then waits over
+# a minute for a download that is stuck, so after 5 seconds what is left is
+# killed. A process can start another as it is killed, so that repeats until
+# none is left, and only then does the leader end and let go of the lock.
+stop_run() {
+  trap '' TERM
+  signal_run TERM
+  for _ in $(seq 10); do
+    ! run_ended || break
+    sleep 0.5
+  done
+  until run_ended; do
+    signal_run KILL
+    sleep 0.1
+  done
+  exit 130
+}
+
+case ${CLOUD_BOX_REPOS_PART:-terminal} in
+  terminal)
+    exec 9>"$run_lock"
+    flock -n 9 || die "a run is still going. Follow it with: tail -f $run_log"
+    # Ctrl+C reaches only this terminal's processes, so it is passed on, even if
+    # the terminal closes meanwhile. If it closes before this starts, the run
+    # carries on, as it does for any dropped connection. Set before the run
+    # starts, so there is no moment when Ctrl+C ends only this process.
+    trap 'trap "" HUP; kill $(jobs -p) 2>/dev/null || true; wait; exit 130' INT
+    echo "==> If the connection drops, this carries on. Reconnect and follow it with: tail -f $run_log"
+    : >"$run_log"
+    CLOUD_BOX_REPOS_PART=leader setsid bash "$0" "$@" </dev/null >"$run_log" 2>&1 &
+    run=$!
+    exec 9>&-
+    # In the background, since bash puts a trap off while it waits for a command
+    # in the foreground, but not in wait.
+    tail -n +1 -s 0.01 -f --pid="$run" "$run_log" &
+    rc=0
+    wait "$run" || rc=$?
+    wait
+    exit "$rc" ;;
+  leader)
+    trap stop_run TERM
+    CLOUD_BOX_REPOS_PART=work bash "$0" "$@" 9>&- &
+    rc=0
+    wait $! || rc=$?
+    exit "$rc" ;;
+esac
+
 command -v gh >/dev/null || die "gh is not installed – run 01-base.sh first"
 if ! gh auth status >/dev/null 2>&1; then
   die "GitHub is not signed in. Owner's step: run
@@ -64,14 +130,17 @@ ran=()
 # the repo's pinned manager, never approved here.
 install_node() {
   local dir=$1 path=$2 pm=$3 pinned list mods inv why stamp log rc=0 skipped='' info='' approve='' ignored_err=''
-  local run=("$pm") args=(install --frozen-lockfile)
+  local run=("$pm") args=(install --frozen-lockfile) unasked=()
   [ "$pm" != npm ] || args=(ci)
+  # pnpm asks before it rebuilds a node_modules another version made, and fails
+  # where there is no terminal to answer in, as here.
+  [ "$pm" != pnpm ] || unasked=(--config.confirmModulesPurge=false)
   pinned=$(jq -r '.packageManager // empty' "$path/package.json" 2>/dev/null || true)
   pinned=${pinned%%+*}
   case $pinned in "$pm"@[0-9]*) [ "$pm" = npm ] || run=(npx --yes "$pinned") ;; *) pinned= ;; esac
   stamp=$(mktemp)
   log=$(mktemp)
-  (cd "$path" && "${run[@]}" "${args[@]}") 2>&1 | tee "$log" || rc=$?
+  (cd "$path" && "${run[@]}" "${args[@]}" "${unasked[@]}") 2>&1 | tee "$log" || rc=$?
   # pnpm 12 exits 1 when it skipped build scripts, and on a re-run it does so
   # without rewriting its inventory. That exit isn't a failed install. Only
   # the last error code is the install's own: a pnpm that a lifecycle script
@@ -150,6 +219,19 @@ install_node() {
   fi
 }
 
+# Prints each host ending in .internal or .local that a lockfile fetches packages
+# from and this box can't resolve. Both endings are reserved for private
+# networks, and Replit has written its package mirror into lockfiles under each.
+# npm retries such a host for over a minute, printing nothing, before it fails.
+unreachable_hosts() {
+  local host
+  # A URL's address ends at a /, ? or #. The host is what is left of it without
+  # a sign-in or a port.
+  grep -aioE 'https?://[^]/?#"[:space:][:cntrl:]]+' "$1" | sed -E 's#^[^/]*//(.*@)?([^:]*).*#\2#' |
+    grep -iE '\.(internal|local)$' | sort -u |
+    while IFS= read -r host; do getent hosts "$host" >/dev/null || echo "$host"; done
+}
+
 # True only for a folder confirmed to hold nothing. A listing that fails counts
 # as not empty, so only a missing or empty folder reaches the clone.
 is_empty_dir() {
@@ -192,11 +274,28 @@ for i in "${!REPO_DIRS[@]}"; do
   # Frozen installs, so the lockfile is never rewritten and a package.json that
   # disagrees with it fails here.
   node_pm=
-  if [ -f "$path/bun.lock" ] || [ -f "$path/bun.lockb" ]; then node_pm=bun
-  elif [ -f "$path/pnpm-lock.yaml" ]; then node_pm=pnpm
-  elif [ -f "$path/package-lock.json" ]; then node_pm=npm
+  # bun reads bun.lockb only where there is no bun.lock.
+  if [ -f "$path/bun.lock" ]; then node_pm=bun; lock=bun.lock
+  elif [ -f "$path/bun.lockb" ]; then node_pm=bun; lock=bun.lockb
+  elif [ -f "$path/pnpm-lock.yaml" ]; then node_pm=pnpm; lock=pnpm-lock.yaml
+  elif [ -f "$path/package-lock.json" ]; then node_pm=npm; lock=package-lock.json
   fi
-  [ -z "$node_pm" ] || install_node "$dir" "$path" "$node_pm"
+  if [ -n "$node_pm" ]; then
+    mapfile -t hosts < <(unreachable_hosts "$path/$lock")
+    # Where a repo sets replace-registry-host, its lockfile doesn't say which
+    # host npm fetches from, so npm is left to try.
+    if [ ${#hosts[@]} -gt 0 ] && [ "$node_pm" = npm ]; then
+      # npm refuses to look a setting up where the repo sets workspaces.
+      swap=$(cd "$path" && npm config get replace-registry-host --workspaces=false) || swap=never
+      case $swap in npmjs | never | '') ;; *) hosts=() ;; esac
+    fi
+    if [ ${#hosts[@]} -eq 0 ]; then
+      install_node "$dir" "$path" "$node_pm"
+    else
+      printf -v from '%s and ' "${hosts[@]}"
+      failed+=("$dir: its $lock fetches packages from ${from% and }, ${hosts[1]:+each }a private address this box can't reach, so its install was skipped. Ask a session in $dir to point those URLs at https://registry.npmjs.org (for Replit's mirror, replace the start of each URL, up to and including /npm/, with https://registry.npmjs.org/), then commit and push")
+    fi
+  fi
   if [ -f "$path/uv.lock" ]; then
     (cd "$path" && uv sync --frozen) || failed+=("$dir: uv sync --frozen failed")
   fi
