@@ -287,7 +287,7 @@ for i in "${!REPO_DIRS[@]}"; do
     if [ ${#hosts[@]} -gt 0 ] && [ "$node_pm" = npm ]; then
       # npm refuses to look a setting up where the repo sets workspaces.
       swap=$(cd "$path" && npm config get replace-registry-host --workspaces=false) || swap=never
-      case $swap in npmjs | never) ;; *) hosts=() ;; esac
+      case $swap in npmjs | never | '') ;; *) hosts=() ;; esac
     fi
     if [ ${#hosts[@]} -eq 0 ]; then
       install_node "$dir" "$path" "$node_pm"

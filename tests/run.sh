@@ -46,7 +46,7 @@ stub journalctl 'printf "%s\n" "${STUB_JOURNAL:-}"'
 # An install of obsidian-headless leaves the ob stub reporting its version.
 stub npm 'case "$1 $2" in
   "install -g") mkdir -p "$STUB_DIR/ob"; echo "${3#obsidian-headless@}" >"$STUB_DIR/ob/version" ;;
-  "config get") case "${STUB_NPM_REPLACE:-npmjs}" in fails) echo "{ error }"; exit 1 ;; *) echo "${STUB_NPM_REPLACE:-npmjs}" ;; esac ;;
+  "config get") case "${STUB_NPM_REPLACE:-npmjs}" in fails) echo "{ error }"; exit 1 ;; blank) echo ;; *) echo "${STUB_NPM_REPLACE:-npmjs}" ;; esac ;;
   "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;;
 esac'
 # Obsidian's headless client. Remote vaults come from $STUB_DIR/ob-remote.json,
@@ -2164,7 +2164,7 @@ else
 fi
 
 # A repo that has npm swap a lockfile's hosts for its registry can install.
-for swap in always https://other.internal/npm/ never fails; do
+for swap in always https://other.internal/npm/ never blank fails; do
   repo_fixture app package-lock.json
   echo '"https://npm.corp.internal/a.tgz"' >"$T/home/Workspace/app/package-lock.json"
   out=$(repos STUB_NPM_REPLACE=$swap) && rc=0 || rc=$?
@@ -2172,9 +2172,9 @@ for swap in always https://other.internal/npm/ never fails; do
   ! grep -q '^npm ci' "$LOG" || ran=yes
   want="0 yes"
   name="03-repos.sh leaves npm to try a private host it can't reach where the repo sets replace-registry-host=$swap"
-  case $swap in never | fails)
+  case $swap in never | blank | fails)
     want="1 no"
-    name="03-repos.sh skips an npm install from a private host it can't reach where replace-registry-host is never or can't be read ($swap)" ;;
+    name="03-repos.sh skips an npm install from a private host it can't reach where replace-registry-host is never, blank or can't be read ($swap)" ;;
   esac
   if [ "$rc $ran" != "$want" ]; then
     bad "$name" "exit $rc"$'\n'"$out"
