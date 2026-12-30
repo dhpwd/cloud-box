@@ -2151,10 +2151,10 @@ if [ "$rc" -ne 0 ] || ! grep -q '^bun install --frozen-lockfile' "$LOG" || grep 
 else
   ok "$name"
 fi
-# A private host on the owner's own network, and a public one with .internal
-# inside its name, which isn't looked up.
+# A private host on the owner's own network, and public ones with .internal
+# inside the name or .local in the sign-in, which aren't looked up.
 repo_fixture app package-lock.json
-printf '"https://npm.corp.internal/a.tgz"\n"https://x.internal.example.com/b.tgz"\n' >"$T/home/Workspace/app/package-lock.json"
+printf '"https://npm.corp.internal/a.tgz"\n"https://x.internal.example.com/b.tgz"\n"https://dev.local:pw@registry.npmjs.org/c.tgz"\n' >"$T/home/Workspace/app/package-lock.json"
 out=$(repos STUB_RESOLVES=npm.corp.internal) && rc=0 || rc=$?
 name="03-repos.sh installs a repo whose lockfile fetches from a private host that resolves"
 if [ "$rc" -ne 0 ] || ! grep -q '^npm ci' "$LOG" || [ "$(grep '^getent ' "$LOG")" != "getent hosts npm.corp.internal" ]; then
@@ -2163,16 +2163,19 @@ else
   ok "$name"
 fi
 
-# npm fetches from its registry instead of a private host where the repo's
-# .npmrc says to swap every host, or that one.
-for swap in always npm.corp.internal other.internal; do
+# A repo that has npm swap a lockfile's hosts for its registry can install.
+for swap in always npm.corp.internal never; do
   repo_fixture app package-lock.json
   echo '"https://npm.corp.internal/a.tgz"' >"$T/home/Workspace/app/package-lock.json"
   out=$(repos STUB_NPM_REPLACE=$swap) && rc=0 || rc=$?
-  name="03-repos.sh installs a repo whose .npmrc has npm swap the private host in its lockfile, and only then (replace-registry-host=$swap)"
   ran=no
   ! grep -q '^npm ci' "$LOG" || ran=yes
-  case $swap in other.internal) want="1 no" ;; *) want="0 yes" ;; esac
+  want="0 yes"
+  name="03-repos.sh leaves npm to try a private host it can't reach where the repo sets replace-registry-host=$swap"
+  if [ "$swap" = never ]; then
+    want="1 no"
+    name="03-repos.sh skips an npm install from a private host it can't reach where the repo sets replace-registry-host=never"
+  fi
   if [ "$rc $ran" != "$want" ]; then
     bad "$name" "exit $rc"$'\n'"$out"
   else
@@ -2209,6 +2212,7 @@ signal.signal(signal.SIGHUP, signal.SIG_DFL)
 signal.signal(signal.SIGTERM, told_to_end)
 if os.environ.get(\"STUB_OWN_GROUP\"):
     os.setpgrp()
+mark(\"pid\", str(os.getpid()))
 mark(\"session\", str(os.getsid(0)))
 for _ in range(300):
     if os.path.exists(d + \"/go\"):
@@ -2217,12 +2221,13 @@ for _ in range(300):
 sys.exit(1)" "$STUB_DIR/slow"'
 # The script sleeps only while it gives a stopped run time to clean up. Each
 # sleep lasts until the test says so, for at most 20 seconds.
-STUBS="$T/slow" stub sleep 'for _ in $(seq 400); do [ ! -e "$STUB_DIR/slow/kill" ] || exit 0; /usr/bin/sleep 0.05; done'
+STUBS="$T/slow" stub sleep 'touch "$STUB_DIR/slow/waiting"
+for _ in $(seq 400); do [ ! -e "$STUB_DIR/slow/kill" ] || exit 0; /usr/bin/sleep 0.05; done'
 # Runs the script in a terminal of its own. Once its install is running and its
 # output has reached the terminal, it closes the terminal, presses Ctrl+C, or
-# presses Ctrl+C and closes the terminal while the install is ending. Then it
-# prints the script's exit status, or the signal that ended it as a negative
-# number. A suite started in the background can pass signals on as ignored, and
+# presses Ctrl+C and closes the terminal while the install is ending. After the
+# first two it prints the script's exit status, or the signal that ended it as a
+# negative number. After the last the script lasts as long as the install. A suite started in the background can pass signals on as ignored, and
 # bash can't trap one it was started ignoring, so they are put back to their
 # defaults first.
 cat >"$T/slow/in-terminal.py" <<'PY'
@@ -2251,11 +2256,12 @@ while True:
     if how == "interrupt-close" and os.path.exists(slow + "/ending"):
         break
 os.close(terminal)
-print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+if how != "interrupt-close":
+    print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 PY
 slow_fixture() {
   repo_fixture app package-lock.json
-  rm -f "$T"/slow/{session,ending,go,kill}
+  rm -f "$T"/slow/{session,ending,waiting,go,kill}
 }
 SLOW_PATH="PATH=$T/slow:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin"
 RUN_LOG="$T/home/cloud-box-03-repos.log"
@@ -2305,12 +2311,15 @@ fi
 
 # The terminal closes while npm is still undoing its install.
 slow_fixture
-out=$(repos_in_terminal interrupt-close) || true
+out=$(repos_in_terminal interrupt-close 2>&1) || true
+wait_until test -e "$T/slow/waiting" || true
 out2=$(repos) || true
+# Empty, or Z once it has been killed.
+install=$(ps -o stat= -p "$(cat "$T/slow/pid")") || true
 touch "$T/slow/kill"
-name="03-repos.sh finishes stopping when its terminal closes after Ctrl+C, and refuses another run until it has"
-if [ "$out" != -1 ] || [ "$out2" != "$REFUSED" ]; then
-  bad "$name" "exit $out"$'\n'"$out2"
+name="03-repos.sh gives an install time to end after Ctrl+C, stops it if the terminal then closes, and refuses another run until it has"
+if [ "$out2" != "$REFUSED" ] || [[ $install != [!Z]* ]]; then
+  bad "$name" "the install's state: $install"$'\n'"$out$out2"
 elif ! wait_until session_gone; then
   bad "$name: something of the run is left" "$(pgrep -a -s "$(cat "$T/slow/session")" || true)"
   touch "$T/slow/go"

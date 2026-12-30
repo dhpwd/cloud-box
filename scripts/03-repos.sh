@@ -36,20 +36,29 @@ fi
 run_log="$HOME/cloud-box-03-repos.log"
 run_lock="$HOME/.cloud-box-03-repos.lock"
 
-# Ends all the session's other processes. git and npm catch TERM to undo what
-# they had started, and npm then waits over a minute for a download that is
-# stuck, so anything left after 5 seconds is killed.
+# These run in the session's leader, and its other processes are the run. The
+# exec keeps the subshell that starts pgrep from being counted as one.
+run_ended() { [ "$(exec pgrep -s $$)" = $$ ]; }
+signal_run() {
+  local pid
+  for pid in $(pgrep -s $$); do
+    [ "$pid" = $$ ] || kill -"$1" "$pid" 2>/dev/null || true
+  done
+}
+# git and npm catch TERM to undo what they had started, and npm then waits over
+# a minute for a download that is stuck, so after 5 seconds what is left is
+# killed. A process can start another as it is killed, so that repeats until
+# none is left, and only then does the leader end and let go of the lock.
 stop_run() {
-  local signal pid
   trap '' TERM
-  for signal in TERM KILL; do
-    for pid in $(pgrep -s $$); do
-      [ "$pid" = $$ ] || kill -"$signal" "$pid" 2>/dev/null || true
-    done
-    for _ in $(seq 10); do
-      [ "$(pgrep -s $$)" != $$ ] || exit 130
-      sleep 0.5
-    done
+  signal_run TERM
+  for _ in $(seq 10); do
+    ! run_ended || break
+    sleep 0.5
+  done
+  until run_ended; do
+    signal_run KILL
+    sleep 0.1
   done
   exit 130
 }
@@ -60,11 +69,13 @@ case ${CLOUD_BOX_REPOS_PART:-terminal} in
     flock -n 9 || die "a run is still going. Follow it with: tail -f $run_log"
     echo "==> If the connection drops, this carries on. Reconnect and follow it with: tail -f $run_log"
     : >"$run_log"
-    # Ctrl+C reaches only this terminal's processes, so it is passed on.
-    trap 'kill $(jobs -p) 2>/dev/null || true; wait; exit 130' INT
     CLOUD_BOX_REPOS_PART=leader setsid bash "$0" "$@" </dev/null >"$run_log" 2>&1 &
     run=$!
     exec 9>&-
+    # Ctrl+C reaches only this terminal's processes, so it is passed on, even if
+    # the terminal closes meanwhile. If it closes before this starts, the run
+    # carries on, as it does for any dropped connection.
+    trap 'trap "" HUP; kill "$run" 2>/dev/null || true; wait; exit 130' INT
     tail -n +1 -s 0.01 -f --pid="$run" "$run_log" || true
     rc=0
     wait "$run" || rc=$?
@@ -203,20 +214,16 @@ install_node() {
   fi
 }
 
-# Prints each host ending in .internal or .local that a repo's lockfile fetches
-# packages from and this box can't resolve. Both endings are reserved for private
+# Prints each host ending in .internal or .local that a lockfile fetches packages
+# from and this box can't resolve. Both endings are reserved for private
 # networks, and Replit has written its package mirror into lockfiles under each.
 # npm retries such a host for over a minute, printing nothing, before it fails.
 unreachable_hosts() {
-  local path=$1 lock=$2 host
-  grep -aioE 'https?://([^/@"]*@)?[a-z0-9.-]+\.(internal|local)[:/]' "$path/$lock" | sed -E 's#^.*//(.*@)?(.*).$#\2#' | sort -u |
-    while IFS= read -r host; do
-      getent hosts "$host" >/dev/null && continue
-      # npm fetches from its registry instead where the repo's .npmrc says to.
-      [ "$lock" != package-lock.json ] ||
-        case $(cd "$path" && npm config get replace-registry-host </dev/null) in always | "$host") continue ;; esac
-      echo "$host"
-    done
+  local host
+  # The host is what is left of a URL's address without a sign-in or a port.
+  grep -aioE 'https?://[a-z0-9.:@%_~+-]+/' "$1" | sed -E 's#^[^/]*//(.*@)?([^:/]*).*#\2#' |
+    grep -iE '\.(internal|local)$' | sort -u |
+    while IFS= read -r host; do getent hosts "$host" >/dev/null || echo "$host"; done
 }
 
 # True only for a folder confirmed to hold nothing. A listing that fails counts
@@ -268,7 +275,12 @@ for i in "${!REPO_DIRS[@]}"; do
   elif [ -f "$path/package-lock.json" ]; then node_pm=npm; lock=package-lock.json
   fi
   if [ -n "$node_pm" ]; then
-    mapfile -t hosts < <(unreachable_hosts "$path" "$lock")
+    mapfile -t hosts < <(unreachable_hosts "$path/$lock")
+    # Where a repo sets replace-registry-host, its lockfile doesn't say which
+    # host npm fetches from, so npm is left to try.
+    if [ ${#hosts[@]} -gt 0 ] && [ "$node_pm" = npm ]; then
+      case $(cd "$path" && npm config get replace-registry-host) in npmjs | never) ;; *) hosts=() ;; esac
+    fi
     if [ ${#hosts[@]} -eq 0 ]; then
       install_node "$dir" "$path" "$node_pm"
     else
