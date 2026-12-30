@@ -27,6 +27,36 @@ if [ ${#REPO_DIRS[@]} -eq 0 ]; then
   exit 0
 fi
 
+# The run goes in a session of its own, which a dropped SSH connection doesn't
+# reach. nohup isn't enough: node resets the ignored hangup, so npm would die.
+run_log="$HOME/cloud-box-03-repos.log"
+run_lock="$HOME/.cloud-box-03-repos.lock"
+# Ctrl+C reaches only this terminal's processes, so it is passed on. git and npm
+# catch it to undo what they had started, and npm then waits over a minute for a
+# download that is stuck, so anything left after 5 seconds is killed.
+stop_run() {
+  kill -TERM -- "-$run" 2>/dev/null || true
+  for _ in $(seq 50); do
+    kill -0 -- "-$run" 2>/dev/null || exit 130
+    sleep 0.1
+  done
+  kill -KILL -- "-$run" 2>/dev/null || true
+  exit 130
+}
+if [ -z "${CLOUD_BOX_REPOS_DETACHED:-}" ]; then
+  flock -n "$run_lock" true || die "a run is still going. Follow it with: tail -f $run_log"
+  echo "==> If the connection drops, this carries on. Reconnect and follow it with: tail -f $run_log"
+  : >"$run_log"
+  # -o keeps the lock from anything an install leaves running.
+  CLOUD_BOX_REPOS_DETACHED=1 setsid flock -n -o "$run_lock" bash "$0" "$@" </dev/null >"$run_log" 2>&1 &
+  run=$!
+  trap stop_run INT
+  tail -n +1 -s 0.1 -f --pid="$run" "$run_log" || true
+  rc=0
+  wait "$run" || rc=$?
+  exit "$rc"
+fi
+
 command -v gh >/dev/null || die "gh is not installed – run 01-base.sh first"
 if ! gh auth status >/dev/null 2>&1; then
   die "GitHub is not signed in. Owner's step: run
@@ -150,6 +180,16 @@ install_node() {
   fi
 }
 
+# Prints each host ending in .internal that these lockfiles fetch packages from
+# and this box can't resolve. That ending is reserved for private networks, such
+# as the package mirror Replit writes into a repo's lockfile. npm retries such a
+# host for over a minute, printing nothing, before it fails.
+unreachable_hosts() {
+  local host
+  { grep -ahoE 'https?://[A-Za-z0-9.-]+\.internal[:/]' "$@" || true; } | sed -E 's#^https?://(.*).$#\1#' | sort -u |
+    while IFS= read -r host; do getent hosts "$host" >/dev/null || echo "$host"; done
+}
+
 # True only for a folder confirmed to hold nothing. A listing that fails counts
 # as not empty, so only a missing or empty folder reaches the clone.
 is_empty_dir() {
@@ -192,11 +232,23 @@ for i in "${!REPO_DIRS[@]}"; do
   # Frozen installs, so the lockfile is never rewritten and a package.json that
   # disagrees with it fails here.
   node_pm=
-  if [ -f "$path/bun.lock" ] || [ -f "$path/bun.lockb" ]; then node_pm=bun
-  elif [ -f "$path/pnpm-lock.yaml" ]; then node_pm=pnpm
-  elif [ -f "$path/package-lock.json" ]; then node_pm=npm
+  locks=()
+  if [ -f "$path/bun.lock" ] || [ -f "$path/bun.lockb" ]; then
+    node_pm=bun
+    for f in bun.lock bun.lockb; do [ ! -f "$path/$f" ] || locks+=("$f"); done
+  elif [ -f "$path/pnpm-lock.yaml" ]; then node_pm=pnpm; locks=(pnpm-lock.yaml)
+  elif [ -f "$path/package-lock.json" ]; then node_pm=npm; locks=(package-lock.json)
   fi
-  [ -z "$node_pm" ] || install_node "$dir" "$path" "$node_pm"
+  hosts=()
+  [ -z "$node_pm" ] || mapfile -t hosts < <(unreachable_hosts "${locks[@]/#/$path/}")
+  if [ ${#hosts[@]} -gt 0 ]; then
+    printf -v from '%s and ' "${hosts[@]}"
+    private="a private address"
+    [ ${#hosts[@]} -eq 1 ] || private="each a private address"
+    failed+=("$dir: its ${locks[0]}${locks[1]:+ or ${locks[1]}} fetches packages from ${from% and }, $private this box can't reach, so its install was skipped. Ask a session in $dir to point those URLs at https://registry.npmjs.org (for Replit's mirror, replace http://package-firewall.replit.internal/npm/ with https://registry.npmjs.org/), then commit and push")
+  elif [ -n "$node_pm" ]; then
+    install_node "$dir" "$path" "$node_pm"
+  fi
   if [ -f "$path/uv.lock" ]; then
     (cd "$path" && uv sync --frozen) || failed+=("$dir: uv sync --frozen failed")
   fi
