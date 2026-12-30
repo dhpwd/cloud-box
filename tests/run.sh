@@ -370,6 +370,11 @@ if ! grep -qx 'set_box_hostname' "$REPO/scripts/01-base.sh" || ! grep -qx 'write
 else
   ok "01-base.sh sets the hostname and turns on automatic reboots and Tailscale updates"
 fi
+if ! grep -qE '^apt-get update && apt-get -o DPkg::Lock::Timeout=[1-9][0-9]* .*upgrade -y$' "$REPO/scripts/01-base.sh"; then
+  bad "01-base.sh's upgrade waits for a lock an earlier run's apt still holds" "$(grep -n 'upgrade -y' "$REPO/scripts/01-base.sh")"
+else
+  ok "01-base.sh's upgrade waits for a lock an earlier run's apt still holds"
+fi
 
 expect_refusal "an RC_REPOS entry missing from REPOS and VAULTS is refused" "'web' is not a local directory in REPOS or VAULTS" \
   RC_REPOS="app web" bash "$REPO/scripts/05-remote-control.sh"

@@ -19,8 +19,10 @@ echo "==> Architecture: $ARCH"
 
 echo "==> Packages"
 # Keeps a changed config file rather than asking, which would stop a run with
-# no terminal.
-apt-get update && apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y
+# no terminal. On a rerun the upgrade can update Tailscale and cut off the
+# connection it runs over. apt then finishes alone and holds its lock until it
+# has, so the next run waits up to 10 minutes for the lock instead of failing.
+apt-get update && apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y
 # build-essential and pkg-config: native Node modules and Python source builds
 # in an owner's repos need them, and without them the failure only shows as a
 # failed install in 03-repos.sh. ufw is installed here, inactive, so the
