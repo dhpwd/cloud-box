@@ -78,9 +78,12 @@ case ${CLOUD_BOX_REPOS_PART:-terminal} in
     CLOUD_BOX_REPOS_PART=leader setsid bash "$0" "$@" </dev/null >"$run_log" 2>&1 &
     run=$!
     exec 9>&-
-    tail -n +1 -s 0.01 -f --pid="$run" "$run_log" || true
+    # In the background, since bash puts a trap off while it waits for a command
+    # in the foreground, but not in wait.
+    tail -n +1 -s 0.01 -f --pid="$run" "$run_log" &
     rc=0
     wait "$run" || rc=$?
+    wait
     exit "$rc" ;;
   leader)
     trap stop_run TERM
@@ -283,7 +286,8 @@ for i in "${!REPO_DIRS[@]}"; do
     # host npm fetches from, so npm is left to try.
     if [ ${#hosts[@]} -gt 0 ] && [ "$node_pm" = npm ]; then
       # npm refuses to look a setting up where the repo sets workspaces.
-      case $(cd "$path" && npm config get replace-registry-host --workspaces=false) in npmjs | never | '') ;; *) hosts=() ;; esac
+      swap=$(cd "$path" && npm config get replace-registry-host --workspaces=false) || swap=never
+      case $swap in npmjs | never) ;; *) hosts=() ;; esac
     fi
     if [ ${#hosts[@]} -eq 0 ]; then
       install_node "$dir" "$path" "$node_pm"

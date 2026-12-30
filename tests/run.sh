@@ -46,7 +46,7 @@ stub journalctl 'printf "%s\n" "${STUB_JOURNAL:-}"'
 # An install of obsidian-headless leaves the ob stub reporting its version.
 stub npm 'case "$1 $2" in
   "install -g") mkdir -p "$STUB_DIR/ob"; echo "${3#obsidian-headless@}" >"$STUB_DIR/ob/version" ;;
-  "config get") case "${STUB_NPM_REPLACE:-npmjs}" in fails) exit 1 ;; *) echo "${STUB_NPM_REPLACE:-npmjs}" ;; esac ;;
+  "config get") case "${STUB_NPM_REPLACE:-npmjs}" in fails) echo "{ error }"; exit 1 ;; *) echo "${STUB_NPM_REPLACE:-npmjs}" ;; esac ;;
   "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;;
 esac'
 # Obsidian's headless client. Remote vaults come from $STUB_DIR/ob-remote.json,
@@ -2223,6 +2223,8 @@ sys.exit(1)" "$STUB_DIR/slow"'
 # sleep lasts until the test says so, for at most 20 seconds.
 STUBS="$T/slow" stub sleep 'touch "$STUB_DIR/slow/waiting"
 for _ in $(seq 400); do [ ! -e "$STUB_DIR/slow/kill" ] || exit 0; /usr/bin/sleep 0.05; done'
+# Ctrl+C mustn't depend on what shows the log getting it too.
+STUBS="$T/slow" stub tail 'trap "" INT; exec /usr/bin/tail "$@"'
 # Runs the script in a terminal of its own and acts once its install is running
 # and its output has reached the terminal:
 #   close            closes the terminal
@@ -2325,7 +2327,7 @@ early=
 for _ in $(seq 10); do
   out=$(repos_in_terminal interrupt-early) || true
   if [ "$out" != 130 ] || ! wait_until run_over; then
-    early="exit $out"$'\n'"$(cat "$RUN_LOG")"
+    early="exit $out"$'\n'"$(cat "$RUN_LOG" 2>&1 || true)"
     break
   fi
 done
@@ -2338,7 +2340,7 @@ fi
 
 # The terminal closes while npm is still undoing its install.
 slow_fixture
-out=$(repos_in_terminal interrupt-close 2>&1) || true
+out=$(repos_in_terminal interrupt-close 2>&1) || out+=" (exit $?)"
 wait_until test -e "$T/slow/waiting" || true
 out2=$(repos) || true
 # Empty, or Z once it has been killed.
@@ -2392,10 +2394,14 @@ else
   ok "$name"
 fi
 
+# What shows the log lags behind the run.
+mkdir -p "$T/lag"
+STUBS="$T/lag" stub tail '/usr/bin/sleep 1; exec /usr/bin/tail "$@"'
+LAG_PATH="PATH=$T/lag:$STUBS:/usr/bin:/bin:/usr/sbin:/sbin"
 repo_fixture app bun.lock
-out=$(repos) && rc=0 || rc=$?
+out=$(repos "$LAG_PATH") && rc=0 || rc=$?
 log=$(cat "$RUN_LOG")
-out2=$(repos STUB_BUN_INSTALL=1) && rc2=0 || rc2=$?
+out2=$(repos "$LAG_PATH" STUB_BUN_INSTALL=1) && rc2=0 || rc2=$?
 log2=$(cat "$RUN_LOG")
 name="03-repos.sh exits with the run's own status and shows everything in its log"
 if [ "$rc" -ne 0 ] || [ "$out" != "$STARTED"$'\n'"$log" ] || [[ $log != *"$DONE" ]]; then
