@@ -19,8 +19,10 @@ echo "==> Architecture: $ARCH"
 
 echo "==> Packages"
 # Keeps a changed config file rather than asking, which would stop a run with
-# no terminal.
-apt-get update && apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y
+# no terminal. On a rerun the upgrade can update Tailscale and cut off the
+# connection it runs over. apt then finishes alone and holds its lock until it
+# has, so the next run waits up to 10 minutes for the lock instead of failing.
+apt-get update && apt-get -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade -y
 # build-essential and pkg-config: native Node modules and Python source builds
 # in an owner's repos need them, and without them the failure only shows as a
 # failed install in 03-repos.sh. ufw is installed here, inactive, so the
@@ -92,13 +94,14 @@ echo "    effective settings:"
 print_sshd_settings root "$BOX_USER"
 require_sshd_key_only root "$BOX_USER"
 
-echo "==> Unattended security upgrades"
+echo "==> Unattended upgrades: Debian and Tailscale"
 apt-get install -y unattended-upgrades
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'CONF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 CONF
 write_auto_reboot
+write_tailscale_updates
 echo "    an update that needs a restart restarts the box at 04:00 box time ($(timedatectl show -p Timezone --value 2>/dev/null || echo "time zone unknown"))"
 # The timers do the upgrading. unattended-upgrades.service is only the hook
 # that finishes an upgrade at shutdown.
