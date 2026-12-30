@@ -540,6 +540,14 @@ write_auto_reboot() {
     'Unattended-Upgrade::Automatic-Reboot-Time "04:00";' >"$APT_CONF_D/52cloud-box-reboot"
 }
 
+# The stock config upgrades from Debian's repos only, and Tailscale comes from
+# its own, which 02-tailscale-lockdown.sh adds later. apt appends to lists, so
+# this adds to the patterns in 50unattended-upgrades and replaces none.
+write_tailscale_updates() {
+  printf '%s\n' 'Unattended-Upgrade::Origins-Pattern { "origin=Tailscale,label=Tailscale"; };' \
+    >"$APT_CONF_D/52cloud-box-tailscale"
+}
+
 # 01-base.sh's last line. The base can run again after the lockdown, which
 # comes before steps 3 to 8 on an owner's own box, or after the handover.
 print_base_done() {

@@ -331,7 +331,8 @@ expect_refusal "a local directory with '..' is refused" "contains '..'" REPOS=".
 expect_refusal "a BOX_HOSTNAME that isn't a hostname is refused" "BOX_HOSTNAME=Box_1: use lower-case letters" \
   BOX_HOSTNAME=Box_1 bash "$REPO/scripts/03-repos.sh"
 
-# The hostname and automatic reboots, which 01-base.sh sets through lib.sh.
+# The hostname, automatic reboots and Tailscale updates, which 01-base.sh sets
+# through lib.sh.
 fresh_home
 printf '127.0.0.1\tlocalhost\n127.0.1.1\tv2202511123456789.example.net v2202511123456789\n::1\tlocalhost\n' >"$T/hosts"
 : >"$LOG"
@@ -355,12 +356,19 @@ if [ "$(cat "$T/apt/52cloud-box-reboot" 2>/dev/null)" != $'Unattended-Upgrade::A
 else
   ok "base turns on automatic reboots at 04:00 for security updates"
 fi
+run APT_CONF_D="$T/apt" bash -c '. "$1" && read_inputs && write_tailscale_updates && write_tailscale_updates' _ "$REPO/scripts/lib.sh" >/dev/null 2>&1 || true
+if [ "$(cat "$T/apt/52cloud-box-tailscale" 2>/dev/null)" != 'Unattended-Upgrade::Origins-Pattern { "origin=Tailscale,label=Tailscale"; };' ]; then
+  bad "base adds Tailscale's repo to the unattended upgrades" "$(cat "$T/apt/52cloud-box-tailscale" 2>&1)"
+else
+  ok "base adds Tailscale's repo to the unattended upgrades"
+fi
 rm -rf "$T/apt" "$T/hosts"
 # 01-base.sh runs only on a real host, so its calls are checked as text.
-if ! grep -qx 'set_box_hostname' "$REPO/scripts/01-base.sh" || ! grep -qx 'write_auto_reboot' "$REPO/scripts/01-base.sh"; then
-  bad "01-base.sh sets the hostname and turns on automatic reboots" "$(grep -n 'set_box_hostname\|write_auto_reboot' "$REPO/scripts/01-base.sh")"
+if ! grep -qx 'set_box_hostname' "$REPO/scripts/01-base.sh" || ! grep -qx 'write_auto_reboot' "$REPO/scripts/01-base.sh" ||
+  ! grep -qx 'write_tailscale_updates' "$REPO/scripts/01-base.sh"; then
+  bad "01-base.sh sets the hostname and turns on automatic reboots and Tailscale updates" "$(grep -n 'set_box_hostname\|write_auto_reboot\|write_tailscale_updates' "$REPO/scripts/01-base.sh")"
 else
-  ok "01-base.sh sets the hostname and turns on automatic reboots"
+  ok "01-base.sh sets the hostname and turns on automatic reboots and Tailscale updates"
 fi
 
 expect_refusal "an RC_REPOS entry missing from REPOS and VAULTS is refused" "'web' is not a local directory in REPOS or VAULTS" \

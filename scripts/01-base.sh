@@ -92,13 +92,14 @@ echo "    effective settings:"
 print_sshd_settings root "$BOX_USER"
 require_sshd_key_only root "$BOX_USER"
 
-echo "==> Unattended security upgrades"
+echo "==> Unattended upgrades: Debian and Tailscale"
 apt-get install -y unattended-upgrades
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'CONF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 CONF
 write_auto_reboot
+write_tailscale_updates
 echo "    an update that needs a restart restarts the box at 04:00 box time ($(timedatectl show -p Timezone --value 2>/dev/null || echo "time zone unknown"))"
 # The timers do the upgrading. unattended-upgrades.service is only the hook
 # that finishes an upgrade at shutdown.
