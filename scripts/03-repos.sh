@@ -37,8 +37,9 @@ run_log="$HOME/cloud-box-03-repos.log"
 run_lock="$HOME/.cloud-box-03-repos.lock"
 
 # These run in the session's leader, and its other processes are the run. The
-# exec keeps the subshell that starts pgrep from being counted as one.
-run_ended() { [ "$(exec pgrep -s $$)" = $$ ]; }
+# exec keeps the subshell that starts pgrep from being counted as one, and the
+# states leave out a zombie, which has ended and can't be killed.
+run_ended() { [ "$(exec pgrep -r D,R,S,T,t -s $$)" = $$ ]; }
 signal_run() {
   local pid
   for pid in $(pgrep -s $$); do
@@ -67,15 +68,16 @@ case ${CLOUD_BOX_REPOS_PART:-terminal} in
   terminal)
     exec 9>"$run_lock"
     flock -n 9 || die "a run is still going. Follow it with: tail -f $run_log"
+    # Ctrl+C reaches only this terminal's processes, so it is passed on, even if
+    # the terminal closes meanwhile. If it closes before this starts, the run
+    # carries on, as it does for any dropped connection. Set before the run
+    # starts, so there is no moment when Ctrl+C ends only this process.
+    trap 'trap "" HUP; kill $(jobs -p) 2>/dev/null || true; wait; exit 130' INT
     echo "==> If the connection drops, this carries on. Reconnect and follow it with: tail -f $run_log"
     : >"$run_log"
     CLOUD_BOX_REPOS_PART=leader setsid bash "$0" "$@" </dev/null >"$run_log" 2>&1 &
     run=$!
     exec 9>&-
-    # Ctrl+C reaches only this terminal's processes, so it is passed on, even if
-    # the terminal closes meanwhile. If it closes before this starts, the run
-    # carries on, as it does for any dropped connection.
-    trap 'trap "" HUP; kill "$run" 2>/dev/null || true; wait; exit 130' INT
     tail -n +1 -s 0.01 -f --pid="$run" "$run_log" || true
     rc=0
     wait "$run" || rc=$?
@@ -220,8 +222,9 @@ install_node() {
 # npm retries such a host for over a minute, printing nothing, before it fails.
 unreachable_hosts() {
   local host
-  # The host is what is left of a URL's address without a sign-in or a port.
-  grep -aioE 'https?://[a-z0-9.:@%_~+-]+/' "$1" | sed -E 's#^[^/]*//(.*@)?([^:/]*).*#\2#' |
+  # A URL's address ends at a /, ? or #. The host is what is left of it without
+  # a sign-in or a port.
+  grep -aioE 'https?://[^]/?#"[:space:][:cntrl:]]+' "$1" | sed -E 's#^[^/]*//(.*@)?([^:]*).*#\2#' |
     grep -iE '\.(internal|local)$' | sort -u |
     while IFS= read -r host; do getent hosts "$host" >/dev/null || echo "$host"; done
 }
@@ -279,7 +282,8 @@ for i in "${!REPO_DIRS[@]}"; do
     # Where a repo sets replace-registry-host, its lockfile doesn't say which
     # host npm fetches from, so npm is left to try.
     if [ ${#hosts[@]} -gt 0 ] && [ "$node_pm" = npm ]; then
-      case $(cd "$path" && npm config get replace-registry-host) in npmjs | never) ;; *) hosts=() ;; esac
+      # npm refuses to look a setting up where the repo sets workspaces.
+      case $(cd "$path" && npm config get replace-registry-host --workspaces=false) in npmjs | never | '') ;; *) hosts=() ;; esac
     fi
     if [ ${#hosts[@]} -eq 0 ]; then
       install_node "$dir" "$path" "$node_pm"

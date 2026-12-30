@@ -46,7 +46,7 @@ stub journalctl 'printf "%s\n" "${STUB_JOURNAL:-}"'
 # An install of obsidian-headless leaves the ob stub reporting its version.
 stub npm 'case "$1 $2" in
   "install -g") mkdir -p "$STUB_DIR/ob"; echo "${3#obsidian-headless@}" >"$STUB_DIR/ob/version" ;;
-  "config get") echo "${STUB_NPM_REPLACE:-npmjs}" ;;
+  "config get") case "${STUB_NPM_REPLACE:-npmjs}" in fails) exit 1 ;; *) echo "${STUB_NPM_REPLACE:-npmjs}" ;; esac ;;
   "install-scripts ls") printf "%s\n" "${STUB_NPM_SCRIPTS:-{\"allowScripts\": []\}}" ;;
 esac'
 # Obsidian's headless client. Remote vaults come from $STUB_DIR/ob-remote.json,
@@ -2131,7 +2131,7 @@ fi
 # bun's binary lockfile. Only the hosts that don't resolve are named, and never
 # a sign-in from a URL.
 repo_fixture app bun.lockb
-printf '\0\1\377http://up.internal/a.tgz\0https://me:SECRET@down-1.internal:8443/b.tgz\0https://down-2.LOCAL/c.tgz\0' >"$T/home/Workspace/app/bun.lockb"
+printf '\0\1\377http://up.internal/a.tgz\0https://me:SE!CR$ET@down-1.internal:8443?b=1\0https://down-2.LOCAL/c.tgz\0' >"$T/home/Workspace/app/bun.lockb"
 out=$(repos STUB_RESOLVES=up.internal) && rc=0 || rc=$?
 name="03-repos.sh names every private host the box can't reach in a bun.lockb"
 if [ "$rc" -ne 1 ] || grep -q '^bun ' "$LOG" ||
@@ -2164,7 +2164,7 @@ else
 fi
 
 # A repo that has npm swap a lockfile's hosts for its registry can install.
-for swap in always npm.corp.internal never; do
+for swap in always https://other.internal/npm/ never fails; do
   repo_fixture app package-lock.json
   echo '"https://npm.corp.internal/a.tgz"' >"$T/home/Workspace/app/package-lock.json"
   out=$(repos STUB_NPM_REPLACE=$swap) && rc=0 || rc=$?
@@ -2172,10 +2172,10 @@ for swap in always npm.corp.internal never; do
   ! grep -q '^npm ci' "$LOG" || ran=yes
   want="0 yes"
   name="03-repos.sh leaves npm to try a private host it can't reach where the repo sets replace-registry-host=$swap"
-  if [ "$swap" = never ]; then
+  case $swap in never | fails)
     want="1 no"
-    name="03-repos.sh skips an npm install from a private host it can't reach where the repo sets replace-registry-host=never"
-  fi
+    name="03-repos.sh skips an npm install from a private host it can't reach where replace-registry-host is never or can't be read ($swap)" ;;
+  esac
   if [ "$rc $ran" != "$want" ]; then
     bad "$name" "exit $rc"$'\n'"$out"
   else
@@ -2223,16 +2223,23 @@ sys.exit(1)" "$STUB_DIR/slow"'
 # sleep lasts until the test says so, for at most 20 seconds.
 STUBS="$T/slow" stub sleep 'touch "$STUB_DIR/slow/waiting"
 for _ in $(seq 400); do [ ! -e "$STUB_DIR/slow/kill" ] || exit 0; /usr/bin/sleep 0.05; done'
-# Runs the script in a terminal of its own. Once its install is running and its
-# output has reached the terminal, it closes the terminal, presses Ctrl+C, or
-# presses Ctrl+C and closes the terminal while the install is ending. After the
-# first two it prints the script's exit status, or the signal that ended it as a
-# negative number. After the last the script lasts as long as the install. A suite started in the background can pass signals on as ignored, and
-# bash can't trap one it was started ignoring, so they are put back to their
-# defaults first.
+# Runs the script in a terminal of its own and acts once its install is running
+# and its output has reached the terminal:
+#   close            closes the terminal
+#   interrupt        presses Ctrl+C
+#   interrupt-early  presses Ctrl+C at the script's first line instead
+#   interrupt-close  presses Ctrl+C, and closes the terminal while the install
+#                    is ending
+# It then prints the script's exit status, or the signal that ended it as a
+# negative number, except after interrupt-close, where the script lasts as long
+# as the install. It takes in what the run orphans and never collects it, so
+# what has ended stays a zombie until this exits. A suite started in the
+# background can pass signals on as ignored, and bash can't trap one it was
+# started ignoring, so they are put back to their defaults first.
 cat >"$T/slow/in-terminal.py" <<'PY'
-import os, pty, select, signal, sys, time
+import ctypes, os, pty, select, signal, sys, time
 how, slow, command = sys.argv[1], sys.argv[2], sys.argv[3:]
+ctypes.CDLL(None).prctl(36, 1)  # PR_SET_CHILD_SUBREAPER
 for s in (signal.SIGHUP, signal.SIGINT):
     signal.signal(s, signal.SIG_DFL)
 pid, terminal = pty.fork()
@@ -2248,7 +2255,8 @@ while True:
             shown += os.read(terminal, 65536)
         except OSError:
             break
-    if not pressed and os.path.exists(slow + "/session") and b"exists, pulling" in shown:
+    if not pressed and (b"==> If the connection" in shown if how == "interrupt-early" else
+                        os.path.exists(slow + "/session") and b"exists, pulling" in shown):
         if how == "close":
             break
         os.write(terminal, b"\x03")
@@ -2269,7 +2277,7 @@ FOLLOW="tail -f $RUN_LOG"
 STARTED="==> If the connection drops, this carries on. Reconnect and follow it with: $FOLLOW"
 REFUSED="!! a run is still going. Follow it with: $FOLLOW"
 DONE="==> Done. Next: laptop/push.sh from the owner's laptop (see the README)"
-repos_in_terminal() { # close, interrupt or interrupt-close, then NAME=value overrides
+repos_in_terminal() { # close, interrupt, interrupt-early or interrupt-close, then NAME=value overrides
   local how=$1
   shift
   repos "$SLOW_PATH" "$@" python3 "$T/slow/in-terminal.py" "$how" "$T/slow"
@@ -2302,9 +2310,28 @@ slow_fixture
 touch "$T/slow/kill"
 out=$(repos_in_terminal interrupt STUB_OWN_GROUP=1) || true
 name="03-repos.sh stops on Ctrl+C with nothing of the run left, an install that prints nothing included"
-if [ "$out" != 130 ] || ! session_gone; then
+if [ "$out" != 130 ] || ! wait_until session_gone; then
   bad "$name" "exit $out"$'\n'"$(pgrep -a -s "$(cat "$T/slow/session")" || true)"
   touch "$T/slow/go"
+else
+  ok "$name"
+fi
+
+# As the run starts, over and over, since the moment that matters is short.
+slow_fixture
+touch "$T/slow/kill"
+name="03-repos.sh stops on Ctrl+C as soon as it has said it started"
+early=
+for _ in $(seq 10); do
+  out=$(repos_in_terminal interrupt-early) || true
+  if [ "$out" != 130 ] || ! wait_until run_over; then
+    early="exit $out"$'\n'"$(cat "$RUN_LOG")"
+    break
+  fi
+done
+touch "$T/slow/go"
+if [ -n "$early" ]; then
+  bad "$name" "$early"
 else
   ok "$name"
 fi
@@ -2318,7 +2345,7 @@ out2=$(repos) || true
 install=$(ps -o stat= -p "$(cat "$T/slow/pid")") || true
 touch "$T/slow/kill"
 name="03-repos.sh gives an install time to end after Ctrl+C, stops it if the terminal then closes, and refuses another run until it has"
-if [ "$out2" != "$REFUSED" ] || [[ $install != [!Z]* ]]; then
+if [ -n "$out" ] || [ ! -e "$T/slow/ending" ] || [ "$out2" != "$REFUSED" ] || [[ $install != [!Z]* ]]; then
   bad "$name" "the install's state: $install"$'\n'"$out$out2"
 elif ! wait_until session_gone; then
   bad "$name: something of the run is left" "$(pgrep -a -s "$(cat "$T/slow/session")" || true)"
